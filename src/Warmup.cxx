@@ -1,13 +1,17 @@
 // Bounded proposal adaptation followed by discarded fixed-kernel settling.
 #include "BCEngineMCMC.h"
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <algorithm>
 #include <iomanip>
 #include <cmath>
-#include <fstream>
+#include <sstream>
 #include <limits>
 #include <locale>
 #include <stdexcept>
+#include <system_error>
+#include <unistd.h>
 
 void BCEngineMCMC::SetPreRunPolicy(PreRunPolicy policy, unsigned settling_sweeps)
 {
@@ -95,9 +99,7 @@ void BCEngineMCMC::UpdatePreRunStatusOutput() const
 void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
 {
     if (filename.empty()) throw std::invalid_argument("Warmup status requires a filename");
-    const std::string temporary = filename + ".tmp";
-    std::ofstream out(temporary.c_str(), std::ios::trunc);
-    if (!out) throw std::runtime_error("Cannot open warmup status: " + temporary);
+    std::ostringstream out;
     out.imbue(std::locale::classic());
     out << std::setprecision(17);
     const auto& s = fWarmup.status;
@@ -113,11 +115,37 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
         << s.scale_target << ',' << s.scale_gain << ',' << s.scale_decay << ",0.5,"
         << s.factorized_scale_updates << ',' << s.joint_scale_updates << ',' << s.temperature_adaptation << ','
         << s.temperature_updates << ',' << s.last_temperature_update << ',' << s.temperatures_frozen << '\n';
-    out.flush();
-    if (!out) throw std::runtime_error("Cannot flush warmup status: " + temporary);
-    out.close();
-    if (!out || std::rename(temporary.c_str(), filename.c_str()) != 0)
-        throw std::runtime_error("Cannot replace warmup status: " + filename);
+    if (!out) throw std::runtime_error("Cannot format warmup status: " + filename);
+    const std::string contents = out.str();
+
+    // A unique sibling avoids stale temporary files and keeps rename atomic.
+    std::string temporary = filename + ".tmp.XXXXXX";
+    const int fd = ::mkstemp(&temporary[0]);
+    if (fd == -1) {
+        const int error = errno;
+        throw std::system_error(error, std::generic_category(),
+                                "Cannot create temporary warmup status for " + filename);
+    }
+
+    const auto fail = [&](int error, const char* operation) {
+        std::remove(temporary.c_str());
+        throw std::system_error(error, std::generic_category(), operation + filename);
+    };
+    for (std::size_t offset = 0; offset < contents.size();) {
+        const auto count = ::write(fd, contents.data() + offset, contents.size() - offset);
+        if (count < 0 && errno == EINTR)
+            continue;
+        if (count <= 0) {
+            const int error = count < 0 ? errno : EIO;
+            ::close(fd);
+            fail(error, "Cannot write warmup status for ");
+        }
+        offset += count;
+    }
+    if (::close(fd) != 0)
+        fail(errno, "Cannot close temporary warmup status for ");
+    if (std::rename(temporary.c_str(), filename.c_str()) != 0)
+        fail(errno, "Cannot replace warmup status ");
 }
 
 void BCEngineMCMC::RecordPreRunEfficiencies(bool settling, bool joint)
