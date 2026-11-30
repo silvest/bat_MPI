@@ -394,12 +394,13 @@ so an active settling phase takes precedence over completed adaptation. Its
 summary also includes warmup_status when that optional CSV is present. Older
 runs without that file remain supported. Model-specific cuts stay in model code.
 
-LoadProposalFunction(file, warmup) already bypasses adaptation. Its own warmup
-argument remains authoritative, and no second staged settling is added. Status
-records loaded_proposal, zero adaptation sweeps and the actual discarded warmup.
-The cache format is unchanged, and no previous convergence decision is restored.
-The automatic proposal output is saved after settling, so positions match the
-end of discarded warmup while the kernel matches the frozen adapted proposal.
+LoadProposalFunction(file, warmup) runs the requested number of fixed sweeps.
+Status records loaded_proposal, zero adaptation sweeps and the discarded warmup.
+ResumeProposalFunction(file) runs the configured adaptive pre-run from the
+saved kernel and positions. Status records proposal_loaded in both cases, and
+reports the sweeps, scale updates and stopping reason of the current run.
+Automatic proposal output captures the resulting kernel and positions at the
+end of pre-run.
 
 Regression tests Warmup_factorized, Warmup_multivariate and Warmup_pt exercise
 real MPI evaluations, exact budgets despite unmet R/efficiency/minimum gates,
@@ -492,7 +493,8 @@ Configure before initialization:
   model.SetProposalFunctionOutput("fit_proposal.txt");
 
 Disabled by default. Requires at least three temperatures, staged warmup,
-positive settling, no loaded proposal and a positive proposal-check interval.
+positive settling and a positive proposal-check interval. It can run during
+fresh training or when using ResumeProposalFunction.
 The initial batch must include an exchange round. Four doubling batches of
 1000, 2000, 4000 and 8000 sweeps update the ladder at sweeps 1000, 3000, 7000
 and 15000. The sum initial_sweeps*(2^rounds-1), and the factorized phase when
@@ -531,15 +533,24 @@ retains those historical rows and reports adaptation metadata in summary.json;
 prerun occupancies are never posterior weights. pt_temperatures.csv reflects
 the current grid when streaming is enabled. Production uses only the final grid.
 
-Optimized-grid proposals use cache format BAT_MPI_PROPOSAL 2, adding a validated
-PT_LADDER header (ladder count and ordered temperatures). Reloading automatically
-restores optimized intermediate temperatures, with their matching proposals,
-before reevaluating starting points. Configure the same number of temperatures,
-independent ladders and endpoints; the initial intermediates may differ. Never
-enable temperature adaptation with LoadProposalFunction. A re-export preserves
-the v2 metadata. Existing unoptimized caches remain v1 and retain exact ladder
-matching. Older BAT cannot load v2 caches: rebuild/reinstall BAT and all clients.
-The cache still is not a complete chain/RNG checkpoint or a convergence claim.
+Optimized-grid proposals store a PT_LADDER header with the number of independent
+ladders and the ordered temperatures. Reloading restores the optimized
+intermediate temperatures and the proposal for each slot before reevaluating
+the starting points. Configure the same number of temperatures, independent
+ladders and endpoints. The configured intermediate temperatures may differ.
+Proposals saved on an unoptimized grid require an exact ladder match. BAT
+reads both older cache formats (v1 for a fixed grid and v2 for an optimized
+grid). Version 3 also records the smooth scale adaptation update counts so
+the gain schedule can continue on reload. Any run with smooth adaptation
+writes version 3, also without PT, and older BAT builds cannot read it.
+
+LoadProposalFunction uses the saved proposals and ladder for fixed warmup and
+production. Leave temperature adaptation disabled for this mode.
+ResumeProposalFunction trains every slot's saved proposal on the restored grid.
+To also tune the ladder, enable SetPTTemperatureAdaptation and use staged
+warmup. The configured batches start at sweep zero on the restored grid.
+Rejection estimates and swap statistics use samples from the current run.
+After the last update, both settling and production use the final ladder.
 
 Validate improvements at equal computational cost using cold-chain R-hat,
 ESS/hour (including region indicators), region-weight MCSE and agreement across

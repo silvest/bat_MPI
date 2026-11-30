@@ -82,6 +82,23 @@ static void configure(Model& m,bool multivariate,bool pt) {
     m.SetNIterationsPreRunCheck(500); m.SetNIterationsPreRunFactorized(multivariate?1000:0);
     m.SetNIterationsRun(30000); m.SetInitialPositionScheme(BCEngineMCMC::kInitRandomPrior);
 }
+
+static void checkParameterMismatch(Model& model, const std::string& file, const std::string& expected)
+{
+    for (bool resume : {false, true}) {
+        if (resume) model.ResumeProposalFunction(file);
+        else model.LoadProposalFunction(file, 0);
+        try {
+            model.MetropolisPreRun();
+        } catch (const std::runtime_error& error) {
+            require(std::string(error.what()).find(expected) != std::string::npos, error.what());
+            require(model.untouched() && !model.GetProposalFunctionLoaded(), "mismatch left the model initialized");
+            continue;
+        }
+        throw std::runtime_error("Accepted incompatible proposal: " + expected);
+    }
+}
+
 int main(int argc,char** argv) {
     MPI_Init(&argc,&argv); int rank,size; MPI_Comm_rank(MPI_COMM_WORLD,&rank); MPI_Comm_size(MPI_COMM_WORLD,&size);
     try {
@@ -104,16 +121,15 @@ int main(int argc,char** argv) {
             trained.MarginalizeAll(BCIntegrate::kMargMetropolis);
             const auto kernel=trained.kernel();
             // All compatibility failures must happen before chain initialization/collectives.
-            for(unsigned bad=0;bad<7;++bad) {
+            for(unsigned bad=0;bad<6;++bad) {
                 Model m; configure(m,multi,pt);
                 if(bad==0) m.GetParameter(0).SetLimits(-9.,10.);
                 if(bad==1) m.GetParameter(2).Fix(0.5);
                 if(bad==2) m.SetNChains(trained.GetNChains()+1);
                 if(bad==3) m.SetProposeMultivariate(!multi);
-                if(bad==4) m.GetParameter(0).SetName("renamed");
                 std::string input=file;
-                if(bad==5) { input=file+".truncated"; std::ifstream src(file); std::string header; std::getline(src,header); std::ofstream dst(input); dst<<header<<'\n'; }
-                if(bad==6) {
+                if(bad==4) { input=file+".truncated"; std::ifstream src(file); std::string header; std::getline(src,header); std::ofstream dst(input); dst<<header<<'\n'; }
+                if(bad==5) {
                     if(pt) m.SetParallelTempering({1.,4.,9.},2,5);
                     else input=file+".missing";
                 }
@@ -122,6 +138,23 @@ int main(int argc,char** argv) {
                 try { m.MetropolisPreRun(); } catch(const std::runtime_error&) { rejected=true; }
                 require(rejected && m.untouched(),"incompatible proposal not rejected before initialization");
             }
+            Model renamed; configure(renamed,multi,pt);
+            renamed.GetParameter(0).SetName("renamed");
+            checkParameterMismatch(renamed,file,"parameter name mismatch at index 0: cache has 'x', model expects 'renamed'");
+            Model extra; configure(extra,multi,pt);
+            extra.AddParameter("z",-10.,10.);
+            checkParameterMismatch(extra,file,"parameter count mismatch: cache has 3 (2 free), model has 4 (3 free)");
+            Model fewerFree; configure(fewerFree,multi,pt);
+            fewerFree.GetParameter(0).Fix(1.);
+            checkParameterMismatch(fewerFree,file,"parameter count mismatch: cache has 3 (2 free), model has 3 (1 free)");
+            Model reordered; configure(reordered,multi,pt);
+            // x and y have identical bounds. Swapping their slots would assign the wrong covariance axes.
+            reordered.GetParameter(0).SetName("y");
+            reordered.GetParameter(1).SetName("x");
+            checkParameterMismatch(reordered,file,"parameter name mismatch at index 0: cache has 'x', model expects 'y'");
+            Model ambiguous; configure(ambiguous,multi,pt);
+            ambiguous.GetParameter(1).SetName("x");
+            checkParameterMismatch(ambiguous,file,"duplicate model parameter name 'x'");
             Model loaded; configure(loaded,multi,pt); loaded.SetRandomSeed(97531);
             if(pt) loaded.SetPTDiagnosticsOutput("loaded_stream_",1000,0);
             loaded.LoadProposalFunction(file,500);

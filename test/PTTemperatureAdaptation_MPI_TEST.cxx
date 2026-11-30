@@ -12,7 +12,7 @@
 static void check(bool ok, const std::string& why) { if (!ok) throw std::runtime_error(why); }
 class Model : public BCModel {
 public:
-    std::vector<double> frozen, production_temperatures;
+    std::vector<double> frozen, production_temperatures, first_resumed_temperatures;
     unsigned long long draws = 0;
     double sum = 0., sum2 = 0.;
     Model() : BCModel("temperature_test") {
@@ -36,6 +36,9 @@ public:
         return v;
     }
     void MCMCCurrentPointInterface(const std::vector<double>&, int chain, bool) override {
+        if (GetPreRunStatus().proposal_loaded && GetPreRunStatus().stage == "adapting" &&
+            first_resumed_temperatures.empty())
+            first_resumed_temperatures = GetTemperatures();
         if (GetPreRunStatus().stage=="settling" || fMCMCPhase==kMainRun) {
             if (frozen.empty()) { frozen=kernel(); production_temperatures=GetTemperatures(); }
             check(frozen==kernel(), "proposals changed after adaptation");
@@ -122,8 +125,7 @@ int main(int argc,char** argv) {
                 const unsigned first=std::stoul(cells[2]),last=std::stoul(cells[3]);
                 for(unsigned update : {50u,150u,350u})check(!(first<=update && last>update),"diagnostic block straddles ladder change");
             }
-            // A v2 cache restores its optimized intermediates, even with a different
-            // configured initial grid.
+            // Restore optimized intermediates even with a different configured initial grid.
             Model loaded;configure(loaded,joint);loaded.SetPTTemperatureAdaptation(false);
             loaded.SetParallelTempering({1.,3.,7.,16.},2,2);
             const std::string reload_prefix=prefix+"reload_";
@@ -135,6 +137,48 @@ int main(int argc,char** argv) {
             check(loaded.GetPreRunStatus().temperature_updates==0 && loaded.GetPreRunStatus().proposal_loaded,"reload repeated tuning");
             check(!std::ifstream(reload_prefix+"pt_temperature_adaptation.csv"),"reload retained stale temperature adaptation history");
             loaded.SaveProposalFunction(prefix+"restored.txt");
+            // Version 2 has the same ladder and replica records, without smooth-gain history.
+            {
+                std::ifstream current(prefix+"restored.txt");
+                std::ofstream previous(prefix+"v2.txt");
+                std::string version, dimensions, history;
+                std::getline(current,version);
+                std::getline(current,dimensions);
+                std::getline(current,history);
+                check(version == "BAT_MPI_PROPOSAL 3" && history.find("ADAPTATION ") == 0,
+                      "fixed re-save lost smooth adaptation history");
+                const auto records = current.tellg();
+                previous << "BAT_MPI_PROPOSAL 2\n" << dimensions << '\n' << current.rdbuf();
+                current.seekg(records);
+                std::ofstream invalid(prefix+"invalid_history.txt");
+                invalid << version << '\n' << dimensions << "\nADAPTATION -1 0 1\n" << current.rdbuf();
+            }
+            Model invalid_history;
+            configure(invalid_history,joint);
+            invalid_history.ResumeProposalFunction(prefix+"invalid_history.txt");
+            bool rejected_history = false;
+            try { invalid_history.MetropolisPreRun(); } catch (const std::runtime_error&) { rejected_history = true; }
+            check(rejected_history && invalid_history.untouched(), "invalid adaptation history reached initialization");
+            for (bool tune_ladder : {false, true}) {
+                Model resumed;
+                configure(resumed,joint);
+                resumed.SetParallelTempering({1.,3.,7.,16.},2,2);
+                resumed.SetPTTemperatureAdaptation(tune_ladder,50,3,.5);
+                resumed.SetNIterationsPreRunFactorized(10000);
+                resumed.ResumeProposalFunction(prefix + (tune_ladder ? "restored.txt" : "v2.txt"));
+                resumed.SetNIterationsRun(19);
+                resumed.MarginalizeAll(BCIntegrate::kMargMetropolis);
+                const auto progress = resumed.GetPreRunStatus();
+                check(resumed.first_resumed_temperatures == model.GetTemperatures(),
+                      "adaptive reload did not start on the cached ladder");
+                check(progress.temperature_updates == (tune_ladder ? 3u : 0u) &&
+                      progress.last_temperature_update == (tune_ladder ? 350u : 0u) && progress.temperatures_frozen,
+                      "resumed ladder tuning used the wrong schedule");
+                check((resumed.GetTemperatures() != model.GetTemperatures()) == tune_ladder,
+                      "resumed temperature grid did not follow the selected policy");
+                check(resumed.kernel() != loaded.kernel() && progress.adaptation_sweeps == 600 &&
+                      progress.settling_sweeps == 31, "PT proposal training did not resume");
+            }
             // Validate invalid combinations before any MPI evaluation or initialization.
             for(unsigned problem=0;problem<8;++problem) {
                 Model bad;configure(bad,joint);

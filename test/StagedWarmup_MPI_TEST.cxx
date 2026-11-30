@@ -15,7 +15,7 @@ static void check(bool value, const std::string& reason) { if (!value) throw std
 class Model : public BCModel {
 public:
     unsigned settling_calls=0, production_calls=0;
-    std::vector<double> frozen;
+    std::vector<double> frozen, first_resumed_kernel;
     Model() : BCModel("staged_test") {
         AddParameter("x",-5.,5.); AddParameter("y",-5.,5.); AddParameter("fixed",-1.,1.);
         SetPriorConstantAll(); GetParameter(2).Fix(.4);
@@ -35,7 +35,10 @@ public:
         return v;
     }
     void MCMCCurrentPointInterface(const std::vector<double>&, int, bool) override {
-        if(GetPreRunStatus().stage=="settling") {
+        if (GetPreRunStatus().stage == "adapting" && GetPreRunStatus().proposal_loaded) {
+            check(UseMultivariateProposal() == GetProposeMultivariate(), "resume replayed the factorized phase");
+            if (first_resumed_kernel.empty()) first_resumed_kernel = kernel();
+        } else if(GetPreRunStatus().stage=="settling") {
             check(UseMultivariateProposal()==GetProposeMultivariate(),"settling switched back to factorized proposals");
             if(frozen.empty()) frozen=kernel();
             check(frozen==kernel(),"proposal changed during settling"); ++settling_calls;
@@ -113,12 +116,52 @@ int main(int argc,char** argv) {
             }
             Model loaded;configure(loaded,joint,pt,37);
             loaded.LoadProposalFunction(prefix+"proposal.txt",7);
+            loaded.SetProposalFunctionOutput(prefix+"reused.txt");
             loaded.MarginalizeAll(BCIntegrate::kMargMetropolis);
             check(loaded.GetPreRunStatus().proposal_loaded && loaded.GetPreRunStatus().adaptation_sweeps==0 &&
                   loaded.GetPreRunStatus().settling_sweeps==7,"loaded proposal repeated staged adaptation/settling");
             check(loaded.GetPreRunStatus().stop_reason=="loaded_proposal","loaded proposal status incorrect");
             check(loaded.settling_calls==loaded.GetNChains()*7*kernels,"loaded proposal warmup count incorrect");
             check(loaded.kernel()==trained.kernel(),"saved proposal changed on load");
+            for (bool staged : {false, true}) {
+                Model resumed;
+                configure(resumed,joint,pt,7,smooth);
+                if (!staged) resumed.SetPreRunPolicy(BCEngineMCMC::kPreRunLegacy);
+                resumed.SetNIterationsPreRunMin(40);
+                resumed.SetNIterationsPreRunMax(40);
+                resumed.SetMinimumEfficiency(.95);
+                resumed.SetMaximumEfficiency(1.);
+                resumed.SetNIterationsRun(21);
+                resumed.ResumeProposalFunction(prefix+"reused.txt");
+                resumed.SetProposalFunctionOutput(prefix+"resumed.txt");
+                resumed.MarginalizeAll(BCIntegrate::kMargMetropolis);
+                const auto result = resumed.GetPreRunStatus();
+                check(resumed.first_resumed_kernel == loaded.kernel(), "first adaptive move lost the cached kernel");
+                check(resumed.kernel() != loaded.kernel(), "resumed training left the proposal unchanged");
+                if (joint) check(resumed.GetMultivariateCovarianceUpdates() > loaded.GetMultivariateCovarianceUpdates(),
+                                 "joint covariance updates restarted from zero");
+                check(result.adaptation_sweeps == 40 && result.settling_sweeps == (staged ? 7u : 0u),
+                      "resumed run used incorrect adaptation or settling budgets");
+                check(resumed.production_calls == resumed.GetNChains()*21*kernels &&
+                      resumed.GetStatistics().n_samples == 14, "resumed warmup or hot chains entered production");
+                Model reload;
+                configure(reload,joint,pt,0);
+                reload.LoadProposalFunction(prefix+"resumed.txt",0);
+                reload.MetropolisPreRun();
+                check(reload.kernel() == resumed.kernel(), "newly adapted proposal did not round-trip");
+            }
+            if (smooth && !joint) {
+                // Every move is rejected, so the first log-scale update has a known size.
+                // The intermediate fixed reload must preserve the training run's gain.
+                RejectedModel continued;
+                configure(continued,false,pt,0,true);
+                continued.SetNIterationsPreRunMax(1);
+                continued.ResumeProposalFunction(prefix+"reused.txt");
+                continued.MetropolisPreRun();
+                const double step = std::log(continued.GetScaleFactors()[0][0] / loaded.GetScaleFactors()[0][0]);
+                check(std::abs(step + .5/std::pow(status.factorized_scale_updates+1.,.6)) < 1.e-12,
+                      "smooth gain restarted after saving and loading");
+            }
             Model zero;configure(zero,joint,pt,0,smooth);zero.MetropolisPreRun();
             check(zero.GetPreRunStatus().settling_complete && zero.settling_calls==0 && zero.GetNIterationsPreRun()==101,"zero settling ignored");
             // Configuration errors must fail before MPI collectives or initialization.

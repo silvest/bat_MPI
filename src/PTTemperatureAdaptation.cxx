@@ -29,21 +29,23 @@ void BCEngineMCMC::SetPTTemperatureAdaptationOutput(const std::string& filename)
     fPTTuning.output = filename;
 }
 
-void BCEngineMCMC::ValidatePTTemperatureAdaptation() const
+void BCEngineMCMC::ValidatePTTemperatureAdaptation(const std::vector<double>& temperatures) const
 {
     if (!fPTTuning.enabled) return;
-    if (!GetParallelTempering() || fPT.temperatures.size() < 3 || fWarmup.policy != kPreRunStaged ||
-        !fWarmup.settling_sweeps || !fProposalCache.input.empty())
-        throw std::invalid_argument("PT temperature adaptation requires >=3 temperatures, staged prerun, positive settling and no loaded proposal");
+    if (!fProposalCache.input.empty() && !fProposalCache.resume_adaptation)
+        throw std::invalid_argument("PT temperature adaptation with a saved proposal requires ResumeProposalFunction");
+    if (temperatures.size() < 3 || fWarmup.policy != kPreRunStaged || !fWarmup.settling_sweeps)
+        throw std::invalid_argument("PT temperature adaptation requires >=3 temperatures, staged prerun and positive settling");
     const unsigned long long total = static_cast<unsigned long long>(fPTTuning.initial_sweeps)*
         ((1ULL << fPTTuning.rounds)-1);
-    const unsigned long long last = std::max<unsigned long long>(total,
-        fMCMCProposeMultivariate ? fMCMCNIterationsPreRunFactorized : 0);
+    const unsigned factorized = fMCMCProposeMultivariate && !fProposalCache.resume_adaptation ?
+        fMCMCNIterationsPreRunFactorized : 0;
+    const unsigned long long last = std::max<unsigned long long>(total, factorized);
     if (!fMCMCNIterationsPreRunCheck || last + fMCMCNIterationsPreRunCheck > fMCMCNIterationsPreRunMax)
         throw std::invalid_argument("PT temperature adaptation batches must leave at least one full proposal-check window on the final ladder (and joint kernel) within the prerun budget");
     if (fPTTuning.initial_sweeps < fPT.swap_interval)
         throw std::invalid_argument("PT temperature adaptation initial batch must include at least one exchange round");
-    BATPT::UpdateSchedule(fPT.temperatures, std::vector<double>(fPT.temperatures.size()-1, .5), fPTTuning.damping);
+    BATPT::UpdateSchedule(temperatures, std::vector<double>(temperatures.size()-1, .5), fPTTuning.damping);
 }
 
 void BCEngineMCMC::InitializePTTemperatureAdaptation()

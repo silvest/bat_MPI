@@ -54,6 +54,9 @@ of replica slots and their temperatures must match.
 The file is useful for repeated runs of the same target. Structural checks
 reject different parameter names/order, bounds, fixed parameters or values,
 replica counts, proposal types, temperature assignments and malformed data.
+Both reload modes compare the saved and current total and free parameter
+counts, and require a unique name for each parameter. A name mismatch gives
+the index and both names. This check runs before any chain is initialized.
 For example, a proposal trained on one restricted prior region is rejected
 when --pt-full-priors expands those bounds: train a full-domain proposal once.
 
@@ -97,6 +100,43 @@ On a fresh model with matching configuration:
   model.LoadProposalFunction("tuned_proposal.txt", 1000);
   model.SetProposalFunctionOutput("next_proposal.txt");  // optional
   model.MarginalizeAll();
+
+To continue adapting a saved proposal in an ordinary or parallel-tempering
+run, use ResumeProposalFunction on a fresh model. For example:
+
+  model.ResumeProposalFunction("tuned_proposal.txt");
+  model.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 2000);
+  model.SetNIterationsPreRunMax(10000);
+  model.SetProposalFunctionOutput("refined_proposal.txt");
+  model.MarginalizeAll();
+
+This spends 10,000 additional sweeps adapting the loaded proposal and 2,000
+discarded sweeps settling with the result. With the default legacy pre-run
+policy, the usual efficiency and convergence criteria determine when to stop.
+Both modes freeze the proposal for production. The new pre-run starts from
+the saved positions with fresh likelihoods, sampling statistics and convergence
+checks. Joint proposals use the saved covariance and Cholesky transform from
+the first sweep and skip the initial factorized phase.
+
+ResumeProposalFunction restores the covariance update count. For smooth scale
+adaptation, version 3 caches also carry the number of previous coordinate and
+joint updates used to compute the next gain. Select smooth adaptation on the
+new model to continue that schedule. Older v1/v2 caches still load and seed
+adaptation from their saved kernels, with smooth gain counters starting at
+zero, so smooth adaptation restarts with its full initial gain; BAT warns
+when this happens. The pre-run status reports sweeps and scale updates for
+this run.
+
+Any run that used smooth adaptation saves a version 3 cache, including an
+ordinary run without parallel tempering. BAT builds before this version, and
+the clients built against them, cannot read version 3: rebuild and reinstall
+BAT and all its clients before sharing such caches.
+
+In PT, each temperature slot resumes its own local proposal. A saved optimized
+ladder is restored before sampling. To also retune the temperatures, configure
+SetPTTemperatureAdaptation and staged warmup with positive settling. Its new
+batches begin on the restored grid. In HEPfit, use LoadProposal with
+ResumeProposalAdaptation true to select the adaptive path.
 
 LoadProposalFunction schedules validation/loading for the next pre-run
 entry point; it does not start MPI collectives immediately. Configure it
