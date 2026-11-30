@@ -298,7 +298,8 @@ public:
      * at least one proposal-check window on the final grid before fixed settling.
      * Endpoints, replica count and swap interval remain fixed. Damping is in (0,1];
      * each inverse-temperature gap changes by at most exp(+/-0.5) per update.
-     * Disabled by default; incompatible with loading a proposal cache. */
+     * Disabled by default. With ResumeProposalFunction the batches start on
+     * the saved ladder. LoadProposalFunction uses a fixed ladder. */
     void SetPTTemperatureAdaptation(bool enabled = true, unsigned initial_sweeps = 1000,
                                     unsigned rounds = 4, double damping = 0.5);
     bool GetPTTemperatureAdaptation() const { return fPTTuning.enabled; }
@@ -364,7 +365,8 @@ public:
      * GetNIterationsPreRunMax() sweeps, ignoring the legacy minimum and early-stop
      * gates, followed by settling_sweeps discarded sweeps with fixed proposals.
      * The multivariate budget must include at least one joint-proposal sweep.
-     * LoadProposalFunction bypasses tuning and uses its own warmup argument. */
+     * LoadProposalFunction bypasses tuning and uses its own warmup argument.
+     * ResumeProposalFunction uses the selected policy and settling budget. */
     void SetPreRunPolicy(PreRunPolicy policy, unsigned settling_sweeps = 1000);
     /** Select before initialization. Smooth updates act on log proposal standard
      * deviation with diminishing gain and a +/-0.5 maximum log step per window.
@@ -389,6 +391,10 @@ public:
      * Restores per-replica proposals and starting positions, re-evaluates the
      * target, and discards warmup sweeps with fixed proposals. Not an RNG checkpoint. */
     void LoadProposalFunction(const std::string& filename, unsigned warmup = 1000);
+    /** Schedule adaptive pre-run starting from the saved per-replica proposals
+     * and positions. The usual pre-run budgets apply to this run. A saved
+     * multivariate proposal starts directly in the joint kernel. */
+    void ResumeProposalFunction(const std::string& filename);
     /** Save the current proposal and replica positions immediately. */
     void SaveProposalFunction(const std::string& filename) const;
     bool GetProposalFunctionLoaded() const { return fProposalCache.loaded; }
@@ -418,8 +424,8 @@ public:
     /**
      * @return the number of iterations the prerun actually took. If
      * the prerun wasn't run, that's 0. For staged warmup this includes the
-     * adaptation budget and discarded settling; for a loaded proposal only
-     * discarded warmup is counted. Legacy behavior is unchanged.
+     * adaptation budget and discarded settling. For a loaded proposal the count
+     * includes adaptation and settling sweeps performed by the current run.
      */
     unsigned GetNIterationsPreRun() const;
 
@@ -1997,7 +2003,7 @@ protected:
         std::vector<double> rejection_sum;
         std::vector<unsigned long long> observations;
     } fPTTuning;
-    void ValidatePTTemperatureAdaptation() const;
+    void ValidatePTTemperatureAdaptation(const std::vector<double>& temperatures) const;
     void InitializePTTemperatureAdaptation();
     void RecordPTTemperatureRejections();
     bool UpdatePTTemperatures();
@@ -2066,10 +2072,13 @@ protected:
         unsigned warmup;
         bool loaded;
         bool optimized_ladder;
+        bool resume_adaptation = false;
+        unsigned long long prior_factorized_updates = 0, prior_joint_updates = 0;
         ProposalCacheSettings() : warmup(1000), loaded(false), optimized_ladder(false) {}
     };
     ProposalCacheSettings fProposalCache;
     void InitializeFromProposalFunction();
+    void InitializeProposalCovariances();
 
 
 };

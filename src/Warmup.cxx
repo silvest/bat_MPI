@@ -42,7 +42,10 @@ BCEngineMCMC::ScaleUpdateResult BCEngineMCMC::UpdateSmoothProposalScales(bool jo
     if (fMCMCPhase != kPreRun || fWarmup.fixed_kernel || fWarmup.status.stage != "adapting")
         throw std::logic_error("Scale adaptation is allowed only during adaptive warmup");
     auto& updates = joint ? fWarmup.status.joint_scale_updates : fWarmup.status.factorized_scale_updates;
-    const double eta = fWarmup.scale_gain / std::pow(double(++updates), fWarmup.scale_decay);
+    const auto prior_updates = joint ? fProposalCache.prior_joint_updates : fProposalCache.prior_factorized_updates;
+    if (updates == std::numeric_limits<unsigned long long>::max() - prior_updates)
+        throw std::overflow_error("Smooth scale adaptation update count exhausted");
+    const double eta = fWarmup.scale_gain / std::pow(double(prior_updates + ++updates), fWarmup.scale_decay);
     const double lower = std::max(fMCMCScaleFactorLowerLimit, std::numeric_limits<double>::min());
     const double upper = fMCMCScaleFactorUpperLimit;
     ScaleUpdateResult result;
