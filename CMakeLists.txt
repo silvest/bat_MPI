@@ -116,6 +116,11 @@ if(BAT_BUILD_PT_TESTS)
       ${MPIEXEC_PREFLAGS} $<TARGET_FILE:ProposalFunction_MPI_TEST> ${MPIEXEC_POSTFLAGS} ${case})
     set_tests_properties(Proposal_${case} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)
   endforeach()
+  add_executable(ProposalRHistory_MPI_TEST test/ProposalRHistory_MPI_TEST.cxx)
+  target_link_libraries(ProposalRHistory_MPI_TEST PRIVATE BAT::BAT MPI::MPI_CXX)
+  add_test(NAME Proposal_R_history COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:ProposalRHistory_MPI_TEST> ${MPIEXEC_POSTFLAGS})
+  set_tests_properties(Proposal_R_history PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
 endif()
 
 if(BAT_BUILD_PT_TESTS)

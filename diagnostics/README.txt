@@ -402,6 +402,13 @@ reports the sweeps, scale updates and stopping reason of the current run.
 Automatic proposal output captures the resulting kernel and positions at the
 end of pre-run.
 
+Each pre-run R check reports the number of samples per cold chain. On
+reload, a version 4 proposal supplies the previous pre-run estimate for
+comparison. SetResumeRValueHistory(true) with ResumeProposalFunction also
+reports R computed from the saved and new per-chain moments. The fresh
+estimate determines legacy convergence. PROPOSAL_REUSE.txt describes how
+to continue the diagnostic across runs of the same target.
+
 Regression tests Warmup_factorized, Warmup_multivariate and Warmup_pt exercise
 real MPI evaluations, exact budgets despite unmet R/efficiency/minimum gates,
 frozen kernels through settling and production, short/zero settling, cold-only
@@ -452,11 +459,10 @@ joint_scale_updates. The analyzer includes these as typed metadata in summary.js
 Counters count update WINDOWS, not individual parameter/replica updates.
 CMake exports BAT_HAS_SMOOTH_SCALE_ADAPTATION; bat-config --features reports
 smooth-adaptation. Rebuild BAT and clients against matching headers/libraries.
-The tuned-proposal cache format is unchanged: loading restores an already fixed
-kernel and does not run either tuning method. Selected scale-method metadata on
-such a library-loaded run describes configuration, not the cache's training
-history; its update counters are zero. mainGM rejects --smooth-adaptation with
---load-proposal to avoid a misleading comparison of tuning methods.
+LoadProposalFunction uses a fixed kernel. Its scale-method metadata describes
+the current run and its new scale-update counter is zero. ResumeProposalFunction
+continues tuning the cached kernel. The cache also records the smooth gain
+counters for subsequent adaptive runs.
 
 Smooth_scale checks update direction, bounded steps, diminishing gain,
 standard-deviation versus variance units, fixed coordinates, invalid settings,
@@ -541,8 +547,8 @@ ladders and endpoints. The configured intermediate temperatures may differ.
 Proposals saved on an unoptimized grid require an exact ladder match. BAT
 reads both older cache formats (v1 for a fixed grid and v2 for an optimized
 grid). Version 3 also records the smooth scale adaptation update counts so
-the gain schedule can continue on reload. Any run with smooth adaptation
-writes version 3, also without PT, and older BAT builds cannot read it.
+the gain schedule can continue on reload. Version 4 additionally stores
+cold-chain pre-run R-value history when available.
 
 LoadProposalFunction uses the saved proposals and ladder for fixed warmup and
 production. Leave temperature adaptation disabled for this mode.

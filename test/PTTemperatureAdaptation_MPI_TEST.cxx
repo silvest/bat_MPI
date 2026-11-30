@@ -137,21 +137,40 @@ int main(int argc,char** argv) {
             check(loaded.GetPreRunStatus().temperature_updates==0 && loaded.GetPreRunStatus().proposal_loaded,"reload repeated tuning");
             check(!std::ifstream(reload_prefix+"pt_temperature_adaptation.csv"),"reload retained stale temperature adaptation history");
             loaded.SaveProposalFunction(prefix+"restored.txt");
-            // Version 2 has the same ladder and replica records, without smooth-gain history.
+            // Versions 2 and 3 contain the same ladder and replica records,
+            // and v3 adds smooth-gain counters. Neither stored cold R moments.
             {
                 std::ifstream current(prefix+"restored.txt");
                 std::ofstream previous(prefix+"v2.txt");
+                std::ofstream smooth_cache(prefix+"v3.txt");
                 std::string version, dimensions, history;
                 std::getline(current,version);
                 std::getline(current,dimensions);
                 std::getline(current,history);
-                check(version == "BAT_MPI_PROPOSAL 3" && history.find("ADAPTATION ") == 0,
-                      "fixed re-save lost smooth adaptation history");
-                const auto records = current.tellg();
-                previous << "BAT_MPI_PROPOSAL 2\n" << dimensions << '\n' << current.rdbuf();
-                current.seekg(records);
+                check(version == "BAT_MPI_PROPOSAL 4" && history.find("ADAPTATION ") == 0,
+                      "fixed re-save lost diagnostic or smooth history");
+                previous << "BAT_MPI_PROPOSAL 2\n" << dimensions << '\n';
+                smooth_cache << "BAT_MPI_PROPOSAL 3\n" << dimensions << '\n' << history << '\n';
                 std::ofstream invalid(prefix+"invalid_history.txt");
-                invalid << version << '\n' << dimensions << "\nADAPTATION -1 0 1\n" << current.rdbuf();
+                invalid << "BAT_MPI_PROPOSAL 3\n" << dimensions << "\nADAPTATION -1 0 1\n";
+                std::string record;
+                while (std::getline(current,record) && record.find("RVALUE_HISTORY ") != 0) {
+                    previous << record << '\n';
+                    smooth_cache << record << '\n';
+                    invalid << record << '\n';
+                }
+                previous << "END\n";
+                smooth_cache << "END\n";
+                invalid << "END\n";
+            }
+            for (const std::string suffix : {"v2.txt", "v3.txt"}) {
+                Model missing;
+                configure(missing,joint);
+                missing.ResumeProposalFunction(prefix+suffix);
+                missing.SetResumeRValueHistory();
+                bool rejected = false;
+                try { missing.MetropolisPreRun(); } catch (const std::exception&) { rejected = true; }
+                check(rejected && missing.untouched(), "explicit R continuity accepted a cache without moments");
             }
             Model invalid_history;
             configure(invalid_history,joint);
@@ -165,7 +184,7 @@ int main(int argc,char** argv) {
                 resumed.SetParallelTempering({1.,3.,7.,16.},2,2);
                 resumed.SetPTTemperatureAdaptation(tune_ladder,50,3,.5);
                 resumed.SetNIterationsPreRunFactorized(10000);
-                resumed.ResumeProposalFunction(prefix + (tune_ladder ? "restored.txt" : "v2.txt"));
+                resumed.ResumeProposalFunction(prefix + (tune_ladder ? "v3.txt" : "v2.txt"));
                 resumed.SetNIterationsRun(19);
                 resumed.MarginalizeAll(BCIntegrate::kMargMetropolis);
                 const auto progress = resumed.GetPreRunStatus();

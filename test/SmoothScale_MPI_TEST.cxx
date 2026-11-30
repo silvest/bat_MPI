@@ -27,6 +27,32 @@ public:
     }
     double fixedScale() const {return fMCMCProposalFunctionScaleFactor[0][1];}
     void freeze() {fWarmup.fixed_kernel=true;}
+    void checkJointCovariances() {
+        SetNChains(2);
+        SetProposeMultivariate(true);
+        SetNIterationsPreRunFactorized(0);
+        SetInitialScaleFactors({1., 4.});
+        MCMCInitialize();
+        InitializeProposalCovariances();
+        fMCMCPhase = kPreRun;
+        for (unsigned c = 0; c < GetNChains(); ++c) {
+            const double width = fMultivariateProposalFunctionCholeskyDecomposition[c][0][0];
+            check(near(width * width, (c == 0 ? 1. : 4.) * GetParameter(0).GetPriorVariance()),
+                  "initial Cholesky factor ignored the slot scale");
+        }
+        // Slot zero has no variation in y. Slot one has a usable shape.
+        const double prior = fMultivariateProposalFunctionCovariance[0][0][0];
+        fMCMCStatistics[0].covariance[0][0] = 2.;
+        fMCMCStatistics[1].covariance[0][0] = 3.;
+        fMCMCStatistics[1].covariance[2][2] = 4.;
+        check(UpdateMultivariateProposalFunctionCovariances(1.), "moving slot was skipped");
+        check(near(fMultivariateProposalFunctionCovariance[0][0][0], prior),
+              "unit gain erased a partially stationary slot's shape");
+        check(near(fMultivariateProposalFunctionCovariance[1][0][0], 3.), "moving slot kept a stale shape");
+        fMultivariateProposalFunctionCovariance[0].Zero();
+        check(UpdateMultivariateProposalFunctionCovariances(1.) && near(fMultivariateProposalFunctionCovariance[0][0][0], 2.),
+              "import into an empty covariance matrix discarded a varying coordinate");
+    }
 };
 class Gaussian : public BCModel {
 public:
@@ -40,10 +66,35 @@ public:
         for(unsigned c=0;c<GetNColdChains();++c) {const double x=fMCMCStates[c].parameters[1];sum+=x;squares+=x*x;++draws;}
     }
 };
+class Stationary : public Gaussian {
+public:
+    double LogLikelihood(const std::vector<double>& p) override {
+        return p[1] == 0. && p[2] == 0. ? 0. : -std::numeric_limits<double>::infinity();
+    }
+    void checkWarmup() {
+        SetNChains(1);
+        SetProposeMultivariate(true);
+        SetMultivariateCovarianceUpdateLambda(0.);
+        SetInitialPositions(std::vector<double>{.4, 0., 0.});
+        SetPreRunPolicy(kPreRunStaged, 2);
+        SetNIterationsPreRunMax(10);
+        SetNIterationsPreRunFactorized(2);
+        SetNIterationsPreRunCheck(2);
+        MetropolisPreRun();
+        const double scale = GetScaleFactors()[0][0];
+        check(scale > 0. && scale < 2.38 * 2.38 / GetNFreeParameters(),
+              "joint scale did not shrink after zero acceptances");
+        const double width = fMultivariateProposalFunctionCholeskyDecomposition[0][0][0];
+        check(fMultivariateCovarianceUpdates == 0 && near(width * width, scale * GetParameter(1).GetPriorVariance()),
+              "stationary window lost the prior shape or failed to apply the new scale");
+    }
+};
 int main(int argc,char** argv) {
     MPI_Init(&argc,&argv);
     try {
         BCLog::SetLogLevelScreen(BCLog::nothing);
+        Probe shape;shape.checkJointCovariances();
+        Stationary stuck;stuck.checkWarmup();
         Probe up;up.prepare();check(near(up.step(1.),std::exp(.5)),"upper log-step cap or positive update wrong");
         check(up.fixedScale()==0.,"fixed coordinate scale modified");
         Probe down;down.prepare();check(near(down.step(0.),std::exp(-.5)),"negative update wrong");

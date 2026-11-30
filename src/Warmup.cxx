@@ -13,6 +13,95 @@
 #include <system_error>
 #include <unistd.h>
 
+void BCEngineMCMC::SetResumeRValueHistory(bool enabled)
+{
+    if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
+        throw std::logic_error("Configure R-value history before MCMC initialization");
+    fProposalCache.resume_rvalue_history = enabled;
+}
+
+std::vector<double> BCEngineMCMC::GetPreRunRValueHistory() const
+{
+    const auto& h = fRValueHistory;
+    if (!h.samples) return {};
+    std::vector<double> values(GetNParameters(), std::numeric_limits<double>::quiet_NaN());
+    std::vector<double> means(h.mean.size()), variances(h.mean.size());
+    for (unsigned p = 0; p < GetNParameters(); ++p) {
+        if (GetParameter(p).Fixed()) continue;
+        for (unsigned c = 0; c < means.size(); ++c) {
+            means[c] = h.mean[c][p];
+            variances[c] = h.samples > 1 ? h.m2[c][p] / double(h.samples - 1) : 0.;
+        }
+        values[p] = CalculateRValue(means, variances, h.samples, h.correct_for_sampling_variability);
+    }
+    return values;
+}
+
+void BCEngineMCMC::ClearRValueHistory()
+{
+    fRValueHistory = RValueHistory();
+    fRValueHistoryBase = RValueHistory();
+}
+
+void BCEngineMCMC::ReportPreviousRValues()
+{
+    if (!fRValueHistory.samples) {
+        BCLog::OutDetail("Previous pre-run R unavailable: proposal cache contains no cold-chain moments.");
+        return;
+    }
+    BCLog::OutDetail(Form("Previous pre-run R: %llu sweeps per cold chain, %u cold chains",
+        fRValueHistory.samples, GetNColdChains()));
+    const auto values = GetPreRunRValueHistory();
+    for (unsigned p = 0; p < values.size(); ++p)
+        if (!GetParameter(p).Fixed())
+            BCLog::OutDetail(Form("Previous pre-run R for %s: %.6g", GetParameter(p).GetName().c_str(), values[p]));
+    if (fProposalCache.resume_rvalue_history)
+        fRValueHistoryBase = fRValueHistory;
+}
+
+void BCEngineMCMC::UpdateRValueHistory()
+{
+    const unsigned cold = GetNColdChains(), n = fMCMCStatistics.front().n_samples;
+    const auto& base = fRValueHistoryBase;
+    if (n > std::numeric_limits<unsigned long long>::max() - base.samples)
+        throw std::overflow_error("Combined R-value sample count exhausted");
+    auto& h = fRValueHistory;
+    h.samples = base.samples + n;
+    h.correct_for_sampling_variability = fCorrectRValueForSamplingVariability;
+    h.mean.resize(cold);
+    h.m2.resize(cold);
+    const double current_fraction = h.samples ? double(n) / double(h.samples) : 0.;
+    // Each fresh estimate already covers all samples since the last clear.
+    // Merge it with the saved window exactly once using parallel central moments.
+    for (unsigned c = 0; c < cold; ++c) {
+        const auto& current = fMCMCStatistics[c];
+        h.mean[c].resize(GetNParameters());
+        h.m2[c].resize(GetNParameters());
+        for (unsigned p = 0; p < GetNParameters(); ++p) {
+            h.mean[c][p] = current.mean[p];
+            h.m2[c][p] = n > 1 ? current.variance[p] * (n - 1.) : 0.;
+            if (base.samples) {
+                const double delta = current.mean[p] - base.mean[c][p];
+                h.mean[c][p] = base.mean[c][p] + current_fraction * delta;
+                h.m2[c][p] += base.m2[c][p] + delta * delta * (double(base.samples) * current_fraction);
+            }
+            if (!std::isfinite(h.mean[c][p]) || !std::isfinite(h.m2[c][p]) || h.m2[c][p] < 0.) {
+                h = RValueHistory();
+                BCLog::OutWarning("R-value history unavailable: invalid cold-chain moments.");
+                return;
+            }
+        }
+    }
+    if (base.samples) {
+        BCLog::OutDetail(Form("Combined pre-run R: %llu saved + %u current = %llu sweeps per cold chain, %u cold chains",
+            base.samples, n, h.samples, cold));
+        const auto values = GetPreRunRValueHistory();
+        for (unsigned p = 0; p < values.size(); ++p)
+            if (!GetParameter(p).Fixed())
+                BCLog::OutDetail(Form("Combined pre-run R for %s: %.6g", GetParameter(p).GetName().c_str(), values[p]));
+    }
+}
+
 void BCEngineMCMC::SetPreRunPolicy(PreRunPolicy policy, unsigned settling_sweeps)
 {
     if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
