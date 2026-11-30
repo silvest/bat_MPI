@@ -207,6 +207,8 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fPTTuning = other.fPTTuning;
     fPTTuning.output.clear();
     fProposalCache = other.fProposalCache;
+    fRValueHistory = other.fRValueHistory;
+    fRValueHistoryBase = other.fRValueHistoryBase;
     fWarmup = other.fWarmup;
     fWarmup.output.clear();
     // set again in case user overloads the setter to create custom structures
@@ -236,6 +238,8 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fPTTuning = other.fPTTuning;
         fPTTuning.output.clear();
         fProposalCache = other.fProposalCache;
+        fRValueHistory = other.fRValueHistory;
+        fRValueHistoryBase = other.fRValueHistoryBase;
         fWarmup = other.fWarmup;
         fWarmup.output.clear();
         fName = other.fName;
@@ -1485,26 +1489,34 @@ bool BCEngineMCMC::UpdateMultivariateProposalFunctionCovariances(double a)
     if (fMultivariateProposalFunctionCovariance.size() != fMCMCNChains)
         return false;
 
-    // Update covariance matricies
-    unsigned I = 0;
-    for (unsigned i = 0; i < GetNParameters(); ++i) {
-        if (GetParameter(i).Fixed())
-            continue;
-        unsigned J = I;
-        for (unsigned j = i; j < GetNParameters(); ++j) {
-            if (GetParameter(j).Fixed())
-                continue;
-            for (unsigned c = 0; c < fMCMCNChains; ++c) {
-                fMultivariateProposalFunctionCovariance[c][I][J] *= (1 - a);
-                fMultivariateProposalFunctionCovariance[c][I][J] += a * fMCMCStatistics[c].covariance[i][j];
-                fMultivariateProposalFunctionCovariance[c][J][I] = fMultivariateProposalFunctionCovariance[c][I][J];
-            }
-            ++J;
-        }
-        ++I;
-    }
+    std::vector<unsigned> free;
+    for (unsigned p = 0; p < GetNParameters(); ++p)
+        if (!GetParameter(p).Fixed())
+            free.push_back(p);
 
-    return true;
+    bool updated = false;
+    for (unsigned c = 0; c < fMCMCNChains; ++c) {
+        auto& shape = fMultivariateProposalFunctionCovariance[c];
+        const auto& empirical = fMCMCStatistics[c].covariance;
+        // When importing a tree the destination starts at zero and the sample
+        // covariance should be copied even if some entries are constant.
+        if (fMCMCPhase == kPreRun && !free.empty() && shape[0][0] > 0.) {
+            unsigned varying = 0;
+            for (unsigned p : free)
+                if (empirical[p][p] > 0.) ++varying;
+            // With no movement there is no shape estimate. At unit gain even
+            // one constant coordinate would erase its proposal variance.
+            if (!varying || (a == 1. && varying != free.size()))
+                continue;
+        }
+        for (unsigned i = 0; i < free.size(); ++i)
+            for (unsigned j = i; j < free.size(); ++j) {
+                shape[i][j] = (1 - a) * shape[i][j] + a * empirical[free[i]][free[j]];
+                shape[j][i] = shape[i][j];
+            }
+        updated = true;
+    }
+    return updated;
 }
 
 // --------------------------------------------------------
@@ -1694,11 +1706,12 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
         const bool optimized = fProposalCache.optimized_ladder;
         const auto factorized_updates = fProposalCache.prior_factorized_updates + fWarmup.status.factorized_scale_updates;
         const auto joint_updates = fProposalCache.prior_joint_updates + fWarmup.status.joint_scale_updates;
-        const unsigned version = (factorized_updates || joint_updates) ? 3 : (optimized ? 2 : 1);
+        const unsigned version = fRValueHistory.samples ? 4 :
+            ((factorized_updates || joint_updates) ? 3 : (optimized ? 2 : 1));
         out << "BAT_MPI_PROPOSAL " << version << '\n' << n << ' ' << d << ' ' << GetNChains() << ' '
             << fMCMCProposeMultivariate << ' ' << fMCMCProposalFunctionDof << ' '
             << fMultivariateCovarianceUpdates << '\n';
-        if (version == 3)
+        if (version >= 3)
             out << "ADAPTATION " << factorized_updates << ' ' << joint_updates << ' ' << optimized << '\n';
         if (optimized) {
             out << "PT_LADDER " << GetNColdChains() << ' ' << fPT.temperatures.size();
@@ -1729,6 +1742,16 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
             for (double value : fMCMCStates[c].parameters) out << value << ' ';
             out << '\n';
         }
+        if (version == 4) {
+            out << "RVALUE_HISTORY " << GetNColdChains() << ' ' << fRValueHistory.samples << ' '
+                << fRValueHistory.correct_for_sampling_variability << '\n';
+            for (unsigned c = 0; c < GetNColdChains(); ++c) {
+                out << "RVALUE_MOMENTS " << c;
+                for (unsigned p = 0; p < n; ++p)
+                    out << ' ' << fRValueHistory.mean.at(c).at(p) << ' ' << fRValueHistory.m2.at(c).at(p);
+                out << '\n';
+            }
+        }
         out << "END\n";
         out.close();
         if (std::rename(temporary.c_str(), filename.c_str()) != 0)
@@ -1750,7 +1773,7 @@ void BCEngineMCMC::InitializeFromProposalFunction()
     std::string magic;
     unsigned version = 0, n = 0, d = 0, chains = 0, multivariate = 0, updates = 0;
     double dof = 0.;
-    if (!(in >> magic >> version) || magic != "BAT_MPI_PROPOSAL" || version < 1 || version > 3)
+    if (!(in >> magic >> version) || magic != "BAT_MPI_PROPOSAL" || version < 1 || version > 4)
         fail("missing file or unsupported format/version");
     if (!(in >> n >> d >> chains >> multivariate >> dof >> std::ws) || in.peek() == '-' || !(in >> updates) ||
         !std::isfinite(dof))
@@ -1764,7 +1787,7 @@ void BCEngineMCMC::InitializeFromProposalFunction()
         fail("proposal type differs from the configured kernel");
     bool optimized = version == 2;
     unsigned long long factorized_updates = 0, joint_updates = 0;
-    if (version == 3) {
+    if (version >= 3) {
         std::string marker;
         if (!(in >> marker >> std::ws) || marker != "ADAPTATION" || in.peek() == '-' ||
             !(in >> factorized_updates >> std::ws) || in.peek() == '-' ||
@@ -1851,11 +1874,42 @@ void BCEngineMCMC::InitializeFromProposalFunction()
                 fail("saved starting position is outside the current domain");
         }
     }
+    RValueHistory r_history;
+    if (version == 4) {
+        std::string marker;
+        unsigned cold_slots = 0;
+        if (!(in >> marker >> cold_slots >> std::ws) || marker != "RVALUE_HISTORY" ||
+            cold_slots < 2 || cold_slots != GetNColdChains() || in.peek() == '-' ||
+            !(in >> r_history.samples >> r_history.correct_for_sampling_variability) || !r_history.samples)
+            fail("invalid cold-chain R-value history header");
+        if (fProposalCache.resume_rvalue_history &&
+            r_history.samples > std::numeric_limits<unsigned long long>::max() - fMCMCNIterationsPreRunMax)
+            fail("cold-chain R-value sample count cannot accommodate the requested pre-run budget");
+        r_history.mean.assign(cold_slots, std::vector<double>(n));
+        r_history.m2.assign(cold_slots, std::vector<double>(n));
+        for (unsigned c = 0; c < cold_slots; ++c) {
+            unsigned slot;
+            if (!(in >> marker >> slot) || marker != "RVALUE_MOMENTS" || slot != c)
+                fail("missing or unordered cold-chain R-value moments");
+            for (unsigned p = 0; p < n; ++p) {
+                const double mean = read_finite(), m2 = read_finite();
+                const BCParameter& par = GetParameter(p);
+                if (mean < par.GetLowerLimit() || mean > par.GetUpperLimit() || m2 < 0. ||
+                    (r_history.samples == 1 && m2 != 0.) ||
+                    (par.Fixed() && (mean != par.GetFixedValue() || m2 != 0.)))
+                    fail("invalid cold-chain R-value moments for parameter '" + par.GetName() + "'");
+                r_history.mean[c][p] = mean;
+                r_history.m2[c][p] = m2;
+            }
+        }
+    } else if (fProposalCache.resume_rvalue_history) {
+        fail("ResumeRValueHistory requires saved cold-chain R-value moments; this cache has none");
+    }
     std::string end, extra;
     if (!(in >> end) || end != "END" || (in >> extra)) fail("missing END marker or trailing data");
 
     // Saved positions are initial guesses only. Evaluate the current likelihood
-    // and priors; no cached log values, convergence flag, statistics or RNG is reused.
+    // and priors. Convergence decisions and production statistics start fresh.
     fPT.temperatures = temperatures;
     SetInitialPositions(positions);
     if (fProposalCache.resume_adaptation && multivariate && fMCMCNIterationsPreRunFactorized > 0)
@@ -1871,9 +1925,11 @@ void BCEngineMCMC::InitializeFromProposalFunction()
     fProposalCache.optimized_ladder = optimized;
     fProposalCache.prior_factorized_updates = factorized_updates;
     fProposalCache.prior_joint_updates = joint_updates;
+    fRValueHistory = std::move(r_history);
     fWarmup.status.proposal_loaded = true;
     fProposalCache.loaded = true;
     BCLog::OutSummary("Loaded proposal: " + fProposalCache.input);
+    ReportPreviousRValues();
     if (optimized) BCLog::OutSummary("Restored the optimized temperature ladder from the proposal cache.");
 }
 
@@ -2190,7 +2246,6 @@ void BCEngineMCMC::InitializeProposalCovariances()
 
     // Start from a diagonal covariance over the free parameters.
     TMatrixDSym S0(GetNFreeParameters());
-    TMatrixD    CD0(GetNFreeParameters(), GetNFreeParameters());
     unsigned I = 0;
     for (unsigned i = 0; i < GetNParameters(); ++i)
         if (!(GetParameter(i).Fixed())) {
@@ -2200,17 +2255,22 @@ void BCEngineMCMC::InitializeProposalCovariances()
                     S0[I][I] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
             } else
                 S0[I][I] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
-            CD0[I][I] = sqrt(fMCMCProposalFunctionScaleFactor[0][0] * S0[I][I]);
             ++I;
         }
 
     fMultivariateProposalFunctionCovariance.assign(fMCMCNChains, S0);
-    fMultivariateProposalFunctionCholeskyDecomposition.assign(fMCMCNChains, CD0);
+    fMultivariateProposalFunctionCholeskyDecomposition.assign(fMCMCNChains, TMatrixD(I, I));
+    for (unsigned c = 0; c < fMCMCNChains; ++c)
+        for (unsigned i = 0; i < I; ++i)
+            fMultivariateProposalFunctionCholeskyDecomposition[c][i][i] =
+                sqrt(fMCMCProposalFunctionScaleFactor[c][0] * S0[i][i]);
 }
 
 // --------------------------------------------------------
 bool BCEngineMCMC::MetropolisPreRun()
 {
+    if (fProposalCache.resume_rvalue_history && !fProposalCache.resume_adaptation)
+        throw std::invalid_argument("R-value history continuation requires ResumeProposalFunction");
     if (!fProposalCache.resume_adaptation)
         ValidatePTTemperatureAdaptation(fPT.temperatures);
     const bool staged = fWarmup.policy == kPreRunStaged;
@@ -2249,7 +2309,7 @@ bool BCEngineMCMC::MetropolisPreRun()
         MCMCInitialize();
 
         // A fixed first coordinate still needs a positive covariance multiplier.
-        if (smooth && fMCMCProposeMultivariate && GetParameter(0).Fixed())
+        if (fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized && GetParameter(0).Fixed())
             for (auto& scales : fMCMCProposalFunctionScaleFactor) scales[0] = 2.38 * 2.38 / GetNFreeParameters();
         InitializeProposalCovariances();
     }
@@ -2489,24 +2549,18 @@ bool BCEngineMCMC::MetropolisPreRun()
                 if (!std::isfinite(fMCMCRValueParameters[p]) || fMCMCRValueParameters[p] > fMCMCRValueParametersCriterion)
                     fMCMCNIterationsConvergenceGlobal = -1;
             }
-
-            // output results if not converged
-            if (fMCMCNIterationsConvergenceGlobal <= 0) {
+            BCLog::OutDetail(Form("Current pre-run R: %u sweeps per cold chain, %u cold chains",
+                fMCMCStatistics[0].n_samples, GetNColdChains()));
+            if (fMCMCNIterationsConvergenceGlobal <= 0)
                 BCLog::OutDetail(Form("     * Convergence status: Set of %i Markov chains did not converge after %i iterations.", GetNColdChains(), fMCMCCurrentIteration));
-                BCLog::OutDetail(Form("       - %-*s :  R-Value", fParameters.MaxNameLength(), "Parameter"));
-
-                for (unsigned p = 0; p < GetNParameters(); ++p) {
-                    if (GetParameter(p).Fixed())
-                        continue;
-
-                    if (fMCMCRValueParameters[p] < fMCMCRValueParametersCriterion)
-                        BCLog::OutDetail(Form("         %-*s :  %.03f", fParameters.MaxNameLength(), GetParameter(p).GetName().data(), fMCMCRValueParameters[p]));
-                    else if (std::isfinite(fMCMCRValueParameters[p]))
-                        BCLog::OutDetail(Form("         %-*s :  %.03f <-- Greater than threshold", fParameters.MaxNameLength(), GetParameter(p).GetName().data(), fMCMCRValueParameters[p]));
-                    else
-                        BCLog::OutDetail(Form("         %-*s :  error in calculation", fParameters.MaxNameLength(), GetParameter(p).GetName().data()));
-                }
-            } // end convergence conditional
+            BCLog::OutDetail(Form("       - %-*s :  R-Value", fParameters.MaxNameLength(), "Parameter"));
+            for (unsigned p = 0; p < GetNParameters(); ++p) {
+                if (GetParameter(p).Fixed()) continue;
+                const double value = fMCMCRValueParameters[p];
+                const char* note = value > fMCMCRValueParametersCriterion ? " <-- Greater than threshold" : "";
+                BCLog::OutDetail(Form("         %-*s :  %.03f%s", fParameters.MaxNameLength(), GetParameter(p).GetName().c_str(), value, note));
+            }
+            UpdateRValueHistory();
         } // end chains>1 conditional
         fWarmup.status.adaptation_sweeps = fMCMCCurrentIteration;
         fWarmup.status.legacy_rvalue_checked = GetNColdChains() > 1;
@@ -2530,17 +2584,24 @@ bool BCEngineMCMC::MetropolisPreRun()
 
         // Update multivariate proposal function covariances
         if (fMCMCProposeMultivariate) {
-            if (UpdateMultivariateProposalFunctionCovariances())
+            if (UpdateMultivariateProposalFunctionCovariances() || scalesAdjusted)
                 CalculateCholeskyDecompositions();
         }
-        if (UpdatePTTemperatures()) UpdatePreRunStatusOutput();
+        if (UpdatePTTemperatures()) {
+            ClearRValueHistory();
+            UpdatePreRunStatusOutput();
+        }
 
         if (fMCMCCurrentIteration >= (int)fMCMCNIterationsPreRunMax)
             continue;
 
         // reset statistics
+        const bool clear_moments = fMCMCPreRunCheckClear > 0 && nChecks % fMCMCPreRunCheckClear == 0;
+        if (clear_moments) {
+            ClearRValueHistory();
+        }
         for (unsigned c = 0; c < fMCMCStatistics.size(); ++c)
-            if (fMCMCPreRunCheckClear > 0 && nChecks % fMCMCPreRunCheckClear == 0)
+            if (clear_moments)
                 fMCMCStatistics[c].Reset(false, true); // clear means and (co)variances, preserve mode information, clear efficiency information
             else
                 fMCMCStatistics[c].ResetEfficiencies(); // clear only efficiency information
@@ -2595,6 +2656,7 @@ bool BCEngineMCMC::MetropolisPreRun()
     }
 
     EndPTDiagnostics();
+    fRValueHistoryBase = RValueHistory();
     fWarmup.status.adaptation_complete = true;
     fWarmup.status.stop_reason = staged ? "adaptation_budget_exhausted" :
         (fMCMCCurrentIteration >= int(fMCMCNIterationsPreRunMax) ? "legacy_maximum_reached" : "legacy_criteria_met");
@@ -2631,6 +2693,12 @@ bool BCEngineMCMC::MetropolisPreRun()
 // --------------------------------------------------------
 double BCEngineMCMC::RValue(const std::vector<double>& means, const std::vector<double>& variances, unsigned n, bool correctForSamplingVariability)
 {
+    return CalculateRValue(means, variances, n, correctForSamplingVariability);
+}
+
+double BCEngineMCMC::CalculateRValue(const std::vector<double>& means, const std::vector<double>& variances,
+                                      unsigned long long n, bool correctForSamplingVariability)
+{
     // calculate R values according to Brooks & Gelman,
     // "General Methods for Monitoring Convergence of Iterative Simulations, 1998
 
@@ -2660,7 +2728,8 @@ double BCEngineMCMC::RValue(const std::vector<double>& means, const std::vector<
     variance_of_variances /= m - 1.;
 
     // variance of all samples:
-    double full_variance = m * (n - 1.) / (m * n - 1) * mean_of_variances + n * (m - 1.) / (m * n - 1) * variance_of_means;
+    const double total_minus_one = double(m) * double(n) - 1.;
+    double full_variance = m * (n - 1.) / total_minus_one * mean_of_variances + n * (m - 1.) / total_minus_one * variance_of_means;
 
     if (mean_of_variances == 0) {
         BCLOG_DEBUG("mean of variances is zero!");
@@ -2898,6 +2967,7 @@ void BCEngineMCMC::EvaluateObservables(unsigned chain)
 void BCEngineMCMC::ResetResults()
 {
     ResetPreRunStatus();
+    ClearRValueHistory();
     fProposalCache.loaded = false;
     // reset variables
     fMCMCCurrentIteration = -1;
@@ -2933,6 +3003,7 @@ void BCEngineMCMC::MCMCInitialize()
         throw std::invalid_argument("MCMC: chain count must be a positive multiple of the temperature count");
     ResetReplicaExchangeStatistics();
     ResetPreRunStatus();
+    ClearRValueHistory();
     fProposalCache.loaded = false;
     fProposalCache.optimized_ladder = false;
     fProposalCache.prior_factorized_updates = 0;
@@ -2973,9 +3044,9 @@ void BCEngineMCMC::MCMCInitialize()
         }
         // if one scale factor set per chain:
         else if (fMCMCInitialScaleFactors.size() == fMCMCNChains) {
-            fMCMCInitialScaleFactors.reserve(fMCMCNChains);
+            fMCMCProposalFunctionScaleFactor.resize(fMCMCNChains);
             for (unsigned i = 0; i < fMCMCNChains; ++i)
-                fMCMCProposalFunctionScaleFactor.push_back(std::vector<double>(1, fMCMCInitialScaleFactors[i]));
+                fMCMCProposalFunctionScaleFactor[i].assign(1, fMCMCInitialScaleFactors[i]);
         }
         // else initialize proposal function scale factors to 2.38^2 / number of dimensions
         else {

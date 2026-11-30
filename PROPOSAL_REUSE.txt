@@ -83,7 +83,9 @@ A versioned, full-double-precision, locale-independent text format stores:
   - scales for every replica;
   - covariance matrices and the actual Cholesky transforms, including any
     regularization used by the engine, for multivariate proposals;
-  - end-of-pre-run parameter vectors for every cold AND hot replica.
+  - end-of-pre-run parameter vectors for every cold AND hot replica;
+  - when a pre-run R-value has been measured, the sample count, mean and sum
+    of squared deviations about the mean for each cold chain and parameter.
 
 Files are written to a temporary file beside the destination, then renamed
 only after a successful write. Invalid or truncated inputs are rejected
@@ -118,6 +120,11 @@ the saved positions with fresh likelihoods, sampling statistics and convergence
 checks. Joint proposals use the saved covariance and Cholesky transform from
 the first sweep and skip the initial factorized phase.
 
+If a chain has not moved in the covariance-estimation window, BAT keeps its
+existing proposal shape and can still reduce the joint scale. With a
+covariance update weight of one, BAT also keeps the existing shape when any
+free coordinate has zero sample variance.
+
 ResumeProposalFunction restores the covariance update count. For smooth scale
 adaptation, version 3 caches also carry the number of previous coordinate and
 joint updates used to compute the next gain. Select smooth adaptation on the
@@ -127,10 +134,36 @@ zero, so smooth adaptation restarts with its full initial gain; BAT warns
 when this happens. The pre-run status reports sweeps and scale updates for
 this run.
 
-Any run that used smooth adaptation saves a version 3 cache, including an
-ordinary run without parallel tempering. BAT builds before this version, and
-the clients built against them, cannot read version 3: rebuild and reinstall
-BAT and all its clients before sharing such caches.
+The writer uses version 4 when a pre-run R-value history is available.
+Otherwise it writes version 3 for smooth adaptation, version 2 for an
+optimized ladder, or version 1. Rebuild clients with the matching BAT
+headers and library before reading the new format.
+
+R-values on reload
+------------------
+The default adaptive reload computes its first pre-run R from the first
+new check window. The detail log also reports the previous pre-run estimate and
+its sample count when present in the cache. A long pre-run and a short
+first window can give quite different estimates for the same parameter.
+
+To also see the diagnostic over both runs, call these methods on a model
+with the same likelihood, prior, parameterization and chain layout:
+
+  model.ResumeProposalFunction("tuned_proposal.txt");
+  model.SetResumeRValueHistory(true);
+
+The combined estimate uses the saved and new moments of each cold chain.
+The current-run check still governs legacy stopping. Proposal covariance,
+scale tuning, production and posterior diagnostics use their usual samples.
+The saved moments describe the last adaptive check, including any previous
+history used for that check. Discarded settling and production draws do
+not enter the checkpoint. A fixed reload can re-export the same history.
+An explicit training-statistics reset starts a new diagnostic window.
+
+Continuing R requires a version 4 cache from at least two cold chains.
+With v1-v3 files, resume the proposal and save a new cache to establish
+history for the following run. The same rules apply to factorized and
+multivariate proposals.
 
 In PT, each temperature slot resumes its own local proposal. A saved optimized
 ladder is restored before sampling. To also retune the temperatures, configure

@@ -395,6 +395,14 @@ public:
      * and positions. The usual pre-run budgets apply to this run. A saved
      * multivariate proposal starts directly in the joint kernel. */
     void ResumeProposalFunction(const std::string& filename);
+    /** During adaptive resume, also report R using the saved and current
+     * cold-chain moments. The legacy stopping check uses current-run draws. */
+    void SetResumeRValueHistory(bool enabled = true);
+    /** Draws per cold chain underlying the last available diagnostic snapshot. */
+    unsigned long long GetPreRunRValueHistorySamples() const { return fRValueHistory.samples; }
+    /** Last diagnostic R per parameter, with NaN for fixed parameters.
+     * Returns an empty vector before a diagnostic snapshot is available. */
+    std::vector<double> GetPreRunRValueHistory() const;
     /** Save the current proposal and replica positions immediately. */
     void SaveProposalFunction(const std::string& filename) const;
     bool GetProposalFunctionLoaded() const { return fProposalCache.loaded; }
@@ -2073,12 +2081,27 @@ protected:
         bool loaded;
         bool optimized_ladder;
         bool resume_adaptation = false;
+        bool resume_rvalue_history = false;
         unsigned long long prior_factorized_updates = 0, prior_joint_updates = 0;
         ProposalCacheSettings() : warmup(1000), loaded(false), optimized_ladder(false) {}
     };
     ProposalCacheSettings fProposalCache;
     void InitializeFromProposalFunction();
     void InitializeProposalCovariances();
+
+    struct RValueHistory {
+        unsigned long long samples = 0;
+        bool correct_for_sampling_variability = false;
+        // One row per cold chain. m2 is the sum of squared deviations from mean.
+        std::vector<std::vector<double>> mean, m2;
+    };
+    RValueHistory fRValueHistory;     ///< Last diagnostic, preserved through production.
+    RValueHistory fRValueHistoryBase; ///< Prior draws in the current diagnostic window.
+    void ReportPreviousRValues();
+    void UpdateRValueHistory();
+    void ClearRValueHistory();
+    static double CalculateRValue(const std::vector<double>& means, const std::vector<double>& variances,
+                                  unsigned long long n, bool correctForSamplingVariability);
 
 
 };
