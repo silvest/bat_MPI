@@ -1858,6 +1858,9 @@ void BCEngineMCMC::InitializeFromProposalFunction()
     // and priors; no cached log values, convergence flag, statistics or RNG is reused.
     fPT.temperatures = temperatures;
     SetInitialPositions(positions);
+    if (fProposalCache.resume_adaptation && multivariate && fMCMCNIterationsPreRunFactorized > 0)
+        BCLog::OutSummary(Form("The saved joint proposal is used from the first sweep: the %u configured factorized pre-run iterations are skipped.",
+                               fMCMCNIterationsPreRunFactorized));
     fMCMCNIterationsPreRunFactorized = 0;
     fMCMCProposalFunctionDof = dof;
     MCMCInitialize();
@@ -2238,6 +2241,9 @@ bool BCEngineMCMC::MetropolisPreRun()
             return true;
         }
         BCLog::OutSummary("Resuming pre-run adaptation from the loaded proposal.");
+        if (smooth && !fProposalCache.prior_factorized_updates && !fProposalCache.prior_joint_updates)
+            BCLog::OutWarning("The loaded proposal has no smooth-adaptation history (a v1/v2 cache or legacy training): "
+                              "smooth adaptation restarts with its full initial gain.");
     } else {
         BCLog::OutSummary(Form("Pre-run Metropolis MCMC for model \"%s\" ...", GetName().data()));
         MCMCInitialize();

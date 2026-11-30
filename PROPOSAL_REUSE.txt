@@ -123,7 +123,14 @@ adaptation, version 3 caches also carry the number of previous coordinate and
 joint updates used to compute the next gain. Select smooth adaptation on the
 new model to continue that schedule. Older v1/v2 caches still load and seed
 adaptation from their saved kernels, with smooth gain counters starting at
-zero. The pre-run status reports sweeps and scale updates for this run.
+zero, so smooth adaptation restarts with its full initial gain; BAT warns
+when this happens. The pre-run status reports sweeps and scale updates for
+this run.
+
+Any run that used smooth adaptation saves a version 3 cache, including an
+ordinary run without parallel tempering. BAT builds before this version, and
+the clients built against them, cannot read version 3: rebuild and reinstall
+BAT and all its clients before sharing such caches.
 
 In PT, each temperature slot resumes its own local proposal. A saved optimized
 ladder is restored before sampling. To also retune the temperatures, configure

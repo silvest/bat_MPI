@@ -541,7 +541,8 @@ ladders and endpoints. The configured intermediate temperatures may differ.
 Proposals saved on an unoptimized grid require an exact ladder match. BAT
 reads both older cache formats (v1 for a fixed grid and v2 for an optimized
 grid). Version 3 also records the smooth scale adaptation update counts so
-the gain schedule can continue on reload.
+the gain schedule can continue on reload. Any run with smooth adaptation
+writes version 3, also without PT, and older BAT builds cannot read it.
 
 LoadProposalFunction uses the saved proposals and ladder for fixed warmup and
 production. Leave temperature adaptation disabled for this mode.
