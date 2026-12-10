@@ -124,6 +124,35 @@ double BCDisjointFlatPrior::GetCentralMoment(unsigned n, double xmin, double xma
     return Moment(n, xmin, xmax, mean);
 }
 
+double BCDisjointFlatPrior::ToContiguous(double x) const
+{
+    long double below = 0; // allowed width of the intervals below the current one
+    for (size_t k = 0; k < fIntervals.size(); ++k) {
+        const Interval& interval = fIntervals[k];
+        const long double width = interval.second - interval.first;
+        if (x < interval.first) // below the union or in the gap below interval k
+            return static_cast<double>(fIntervals.front().first + below);
+        if (x <= interval.second)
+            return static_cast<double>(fIntervals.front().first + below + (x - interval.first));
+        below += width;
+    }
+    return GetContiguousUpper();
+}
+
+double BCDisjointFlatPrior::FromContiguous(double u) const
+{
+    long double offset = static_cast<long double>(u) - fIntervals.front().first;
+    if (!(offset > 0))
+        return fIntervals.front().first;
+    for (const auto& interval : fIntervals) {
+        const long double width = interval.second - interval.first;
+        if (offset <= width)
+            return static_cast<double>(interval.first + offset);
+        offset -= width;
+    }
+    return fIntervals.back().second;
+}
+
 double BCDisjointFlatPrior::GetRandomValue(double xmin, double xmax, TRandom* const random)
 {
     const long double width = Width(xmin, xmax);

@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include "BCAux.h"
+#include "BCDisjointFlatPrior.h"
 #include "BCGaussianPrior.h"
 #include "BCH1D.h"
 #include "BCH2D.h"
@@ -186,6 +187,7 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
       fMCMCStates(other.fMCMCStates),
       fMCMCStatistics(other.fMCMCStatistics),
       fMCMCStatistics_AllChains(other.fMCMCStatistics_AllChains),
+      fMCMCProposalStatistics(other.fMCMCProposalStatistics),
       fCorrectRValueForSamplingVariability(other.fCorrectRValueForSamplingVariability),
       fMCMCRValueParametersCriterion(other.fMCMCRValueParametersCriterion),
       fMCMCRValueParameters(other.fMCMCRValueParameters),
@@ -281,6 +283,7 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fMCMCStates = other.fMCMCStates;
         fMCMCStatistics = other.fMCMCStatistics;
         fMCMCStatistics_AllChains = other.fMCMCStatistics_AllChains;
+        fMCMCProposalStatistics = other.fMCMCProposalStatistics;
         fCorrectRValueForSamplingVariability = other.fCorrectRValueForSamplingVariability;
         fMCMCRValueParametersCriterion = other.fMCMCRValueParametersCriterion;
         fMCMCRValueParameters = other.fMCMCRValueParameters;
@@ -1417,6 +1420,7 @@ void BCEngineMCMC::Remarginalize(bool autorange)
 
     fMCMCStatistics.assign(fMCMCNChains, BCEngineMCMC::Statistics(GetNParameters(), GetNObservables()));
     fMCMCStatistics_AllChains.Init(GetNParameters(), GetNObservables());
+    fMCMCProposalStatistics.clear();
 
     fMCMCTree_State.log_probability = -std::numeric_limits<double>::infinity();
 
@@ -1441,7 +1445,7 @@ void BCEngineMCMC::Remarginalize(bool autorange)
             fMCMCNIterationsConvergenceGlobal = fMCMCCurrentIteration;
         }
 
-        fMCMCStatistics[fMCMCTree_Chain].Update(fMCMCStates[fMCMCTree_Chain]);
+        UpdateChainStatistics(fMCMCTree_Chain);
 
         if (fMCMCPhase <= 0)
             continue;
@@ -1497,7 +1501,8 @@ bool BCEngineMCMC::UpdateMultivariateProposalFunctionCovariances(double a)
     bool updated = false;
     for (unsigned c = 0; c < fMCMCNChains; ++c) {
         auto& shape = fMultivariateProposalFunctionCovariance[c];
-        const auto& empirical = fMCMCStatistics[c].covariance;
+        // In the coordinates the proposal steps in (gap-free for disjoint flat priors).
+        const auto& empirical = GetProposalCoordinateCovariance(c);
         // When importing a tree the destination starts at zero and the sample
         // covariance should be copied even if some entries are constant.
         if (fMCMCPhase == kPreRun && !free.empty() && shape[0][0] > 0.) {
@@ -1609,14 +1614,21 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned chain, std::vector<double
 
     // add values into x
     int I = 0;
+    bool within = true;
     for (unsigned i = 0; i < GetNParameters() && I < y.GetNrows(); ++i)
         if (!GetParameter(i).Fixed()) {
-            x[i] += y[I] * scale;
+            if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(i)) {
+                // Step in the gap-free coordinate, so the move can cross a gap.
+                const double u = prior->ToContiguous(x[i]) + y[I] * scale;
+                within &= prior->GetContiguousLower() <= u && u <= prior->GetContiguousUpper();
+                x[i] = prior->FromContiguous(u);
+            } else
+                x[i] += y[I] * scale;
             ++I;
         }
 
     // return whether point is within limits, ignoring fixed parameters
-    return GetParameters().IsWithinLimits(x);
+    return within && GetParameters().IsWithinLimits(x);
 }
 
 // --------------------------------------------------------
@@ -1635,11 +1647,74 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned ichain, unsigned ipar, st
     // parameter. this point might not be in the correct volume.
     double proposal = ProposalFunction(ichain, ipar);
 
+    if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(ipar)) {
+        // Step in the gap-free coordinate, in units of the allowed width.
+        const double u = prior->ToContiguous(x[ipar]) + proposal * prior->GetSupportWidth();
+        x[ipar] = prior->FromContiguous(u);
+        return prior->GetContiguousLower() <= u && u <= prior->GetContiguousUpper()
+               && GetParameter(ipar).IsWithinLimits(x[ipar]);
+    }
+
     // modify the parameter under study
     x[ipar] += proposal * GetParameter(ipar).GetRangeWidth();
 
     // check if the point is in the correct volume.
     return GetParameter(ipar).IsWithinLimits(x[ipar]);
+}
+
+// --------------------------------------------------------
+const BCDisjointFlatPrior* BCEngineMCMC::GetContiguousProposalPrior(unsigned parameter) const
+{
+    const BCParameter& p = GetParameter(parameter);
+    if (p.Fixed())
+        return NULL;
+    // The gap-free coordinate translates each interval: unit Jacobian, so a
+    // symmetric step in it is a symmetric proposal on the union.
+    return dynamic_cast<const BCDisjointFlatPrior*>(p.GetPrior().get());
+}
+
+// --------------------------------------------------------
+bool BCEngineMCMC::HasContiguousProposals() const
+{
+    for (unsigned p = 0; p < GetNParameters(); ++p)
+        if (GetContiguousProposalPrior(p))
+            return true;
+    return false;
+}
+
+// --------------------------------------------------------
+void BCEngineMCMC::UpdateChainStatistics(unsigned chain)
+{
+    Statistics& posterior = fMCMCStatistics.at(chain);
+    if (HasContiguousProposals()) {
+        if (fMCMCProposalStatistics.size() != fMCMCStatistics.size())
+            fMCMCProposalStatistics.assign(fMCMCStatistics.size(), Statistics(GetNParameters(), 0));
+        Statistics& proposal = fMCMCProposalStatistics[chain];
+        // Follow every reset of the posterior statistics, wherever it happens.
+        if (proposal.n_samples != posterior.n_samples || proposal.mean.size() != GetNParameters())
+            proposal = Statistics(GetNParameters(), 0);
+        ChainState state;
+        state.parameters = fMCMCStates[chain].parameters;
+        state.log_probability = fMCMCStates[chain].log_probability;
+        for (unsigned p = 0; p < GetNParameters(); ++p)
+            if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(p))
+                state.parameters[p] = prior->ToContiguous(state.parameters[p]);
+        proposal.Update(state);
+    }
+    posterior.Update(fMCMCStates[chain]);
+}
+
+// --------------------------------------------------------
+const std::vector<std::vector<double> >& BCEngineMCMC::GetProposalCoordinateCovariance(unsigned chain) const
+{
+    const Statistics& posterior = fMCMCStatistics.at(chain);
+    if (chain < fMCMCProposalStatistics.size() && HasContiguousProposals()) {
+        const Statistics& proposal = fMCMCProposalStatistics[chain];
+        // Parameter indices of the posterior covariance are the same (observables follow them).
+        if (proposal.n_samples == posterior.n_samples && proposal.mean.size() == GetNParameters())
+            return proposal.covariance;
+    }
+    return posterior.covariance;
 }
 
 // --------------------------------------------------------
@@ -2249,7 +2324,10 @@ void BCEngineMCMC::InitializeProposalCovariances()
     unsigned I = 0;
     for (unsigned i = 0; i < GetNParameters(); ++i)
         if (!(GetParameter(i).Fixed())) {
-            if (GetParameter(i).GetPrior() != NULL) {
+            if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(i))
+                // Flat on the gap-free coordinate the proposal steps in.
+                S0[I][I] = prior->GetSupportWidth() * prior->GetSupportWidth() / 12;
+            else if (GetParameter(i).GetPrior() != NULL) {
                 S0[I][I] = GetParameter(i).GetPriorVariance();
                 if (!std::isfinite(S0[I][I]))
                     S0[I][I] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
@@ -2397,7 +2475,7 @@ bool BCEngineMCMC::MetropolisPreRun()
 
             // update chain statistics
             for (unsigned c = 0; c < fMCMCNChains; ++c)
-                fMCMCStatistics[c].Update(fMCMCStates[c]);
+                UpdateChainStatistics(c);
 
             // update output tree
             if (fMCMCFlagWritePreRunToFile)
@@ -2795,6 +2873,7 @@ bool BCEngineMCMC::Metropolis()
         // reset statistics
         for (unsigned c = 0; c < fMCMCStatistics.size(); ++c)
             fMCMCStatistics[c].Reset(false, true); // keep mode, reset efficiencies
+        fMCMCProposalStatistics.clear(); // proposals are fixed from here on
 
         // reset iterations
         for (unsigned c = 0; c < fMCMCStates.size(); ++c)
@@ -2973,6 +3052,7 @@ void BCEngineMCMC::ResetResults()
     fMCMCCurrentIteration = -1;
     fMCMCStatistics.clear();
     fMCMCStatistics_AllChains.Clear();
+    fMCMCProposalStatistics.clear();
     fMCMCProposalFunctionScaleFactor.clear();
     fMCMCStates.clear();
     fMCMCNIterationsConvergenceGlobal = -1;
@@ -3017,6 +3097,7 @@ void BCEngineMCMC::MCMCInitialize()
     // reset statistics counters
     fMCMCStatistics.assign(fMCMCNChains, BCEngineMCMC::Statistics(GetNParameters(), GetNObservables()));
     fMCMCStatistics_AllChains.Init(GetNParameters(), GetNObservables());
+    fMCMCProposalStatistics.clear();
 
     // reset states holder
     fMCMCStates.assign(fMCMCNChains, ChainState(GetNObservables()));
