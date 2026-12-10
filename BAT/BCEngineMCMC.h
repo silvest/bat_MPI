@@ -1468,6 +1468,12 @@ public:
     bool HasContiguousProposals() const;
 
     /**
+     * Range of the contiguous coordinate of a parameter with a disjoint flat
+     * prior that lies within the parameter's limits: support outside them is
+     * never accepted, so steps are scaled to the part inside. */
+    std::pair<double, double> GetContiguousProposalRange(unsigned parameter) const;
+
+    /**
      * Generate a new point using the Metropolis algorithm for all chains.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();

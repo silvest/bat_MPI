@@ -131,9 +131,9 @@ double BCDisjointFlatPrior::ToContiguous(double x) const
         const Interval& interval = fIntervals[k];
         const long double width = interval.second - interval.first;
         if (x < interval.first) // below the union or in the gap below interval k
-            return static_cast<double>(fIntervals.front().first + below);
+            return static_cast<double>(below);
         if (x <= interval.second)
-            return static_cast<double>(fIntervals.front().first + below + (x - interval.first));
+            return static_cast<double>(below + (x - interval.first));
         below += width;
     }
     return GetContiguousUpper();
@@ -141,7 +141,7 @@ double BCDisjointFlatPrior::ToContiguous(double x) const
 
 double BCDisjointFlatPrior::FromContiguous(double u) const
 {
-    long double offset = static_cast<long double>(u) - fIntervals.front().first;
+    long double offset = u; // allowed width still to cover
     if (!(offset > 0))
         return fIntervals.front().first;
     for (const auto& interval : fIntervals) {

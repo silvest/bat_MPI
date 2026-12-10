@@ -118,7 +118,7 @@ if(BAT_BUILD_PT_TESTS)
   endforeach()
   add_executable(DisjointProposal_MPI_TEST test/DisjointProposal_MPI_TEST.cxx)
   target_link_libraries(DisjointProposal_MPI_TEST PRIVATE BAT::BAT MPI::MPI_CXX)
-  foreach(case IN ITEMS factorized multivariate pt)
+  foreach(case IN ITEMS factorized multivariate pt limits)
     add_test(NAME Disjoint_${case} COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 3
       ${MPIEXEC_PREFLAGS} $<TARGET_FILE:DisjointProposal_MPI_TEST> ${MPIEXEC_POSTFLAGS} ${case})
     set_tests_properties(Disjoint_${case} PROPERTIES TIMEOUT 120 RUN_SERIAL TRUE)

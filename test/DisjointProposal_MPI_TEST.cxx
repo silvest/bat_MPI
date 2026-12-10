@@ -37,19 +37,23 @@ static void checkContiguousMap()
 {
     // Unequal widths and an unsorted input.
     BCDisjointFlatPrior p({{2., 2.5}, {-1., 0.}, {0.5, 1.}});
-    check(p.GetContiguousLower() == -1. && std::abs(p.GetContiguousUpper() - 1.) < 1e-15
+    check(p.GetContiguousLower() == 0. && std::abs(p.GetContiguousUpper() - 2.) < 1e-15
           && std::abs(p.GetSupportWidth() - 2.) < 1e-15, "wrong contiguous range");
     const double xs[] = {-1., -0.3, 0., 0.5, 0.75, 1., 2., 2.2, 2.5};
-    const double us[] = {-1., -0.3, 0., 0., 0.25, 0.5, 0.5, 0.7, 1.};
+    const double us[] = {0., 0.7, 1., 1., 1.25, 1.5, 1.5, 1.7, 2.};
     for (unsigned k = 0; k < 9; ++k)
         check(std::abs(p.ToContiguous(xs[k]) - us[k]) < 1e-14, "wrong contiguous coordinate");
     for (double x : {-0.9, -0.01, 0.6, 0.99, 2.01, 2.49})
         check(std::abs(p.FromContiguous(p.ToContiguous(x)) - x) < 1e-14, "contiguous map does not invert");
     // Joints map to the upper end of the lower interval; gaps and outside clamp.
-    check(p.FromContiguous(0.) == 0. && p.FromContiguous(0.5) == 1., "wrong joint convention");
-    check(p.ToContiguous(0.2) == 0. && p.ToContiguous(1.7) == 0.5, "gap point not moved down");
-    check(p.ToContiguous(-5.) == -1. && p.ToContiguous(9.) == p.GetContiguousUpper(), "outside point not clamped");
+    check(p.FromContiguous(1.) == 0. && p.FromContiguous(1.5) == 1., "wrong joint convention");
+    check(p.ToContiguous(0.2) == 1. && p.ToContiguous(1.7) == 1.5, "gap point not moved down");
+    check(p.ToContiguous(-5.) == 0. && p.ToContiguous(9.) == p.GetContiguousUpper(), "outside point not clamped");
     check(p.FromContiguous(-3.) == -1. && p.FromContiguous(3.) == 2.5, "contiguous coordinate not clamped");
+    // Intervals far from the origin: the coordinate must resolve the narrow ones.
+    BCDisjointFlatPrior far({{-1e16, -1e16 + 2}, {0., 2.}});
+    for (double x : {0.25, 0.75, 1.5})
+        check(far.FromContiguous(far.ToContiguous(x)) == x, "contiguous map loses precision far from the origin");
 }
 
 class SignModel : public BCModel {
@@ -59,11 +63,13 @@ public:
     std::vector<std::vector<double> > last;
     unsigned samples = 0;
     unsigned long long evaluations = 0;
-    SignModel() : BCModel("disjoint_proposal_test") {
+    // wide: the prior's lower interval reaches far below the parameter limits,
+    // so only [-1.5,-0.5] U [0.5,1.5] can be accepted, as in the other scenarios.
+    explicit SignModel(bool wide = false) : BCModel("disjoint_proposal_test") {
         for (unsigned i = 0; i < D; ++i) {
             AddParameter("c" + std::to_string(i), -1.5, 1.5);
             GetParameter(i).SetPrior(std::make_shared<BCDisjointFlatPrior>(
-                std::vector<std::pair<double, double> >{{-1.5, -0.5}, {0.5, 1.5}}));
+                std::vector<std::pair<double, double> >{{wide ? -1e6 : -1.5, -0.5}, {0.5, 1.5}}));
         }
     }
     double LogLikelihood(const std::vector<double>& p) override {
@@ -102,8 +108,10 @@ int main(int argc, char** argv)
     MPI_Comm_size(MPI_COMM_WORLD, &size);
     try {
         const std::string scenario = argc > 1 ? argv[1] : "multivariate";
-        check(scenario == "multivariate" || scenario == "factorized" || scenario == "pt", "unknown scenario");
-        SignModel m;
+        check(scenario == "multivariate" || scenario == "factorized" || scenario == "pt"
+              || scenario == "limits", "unknown scenario");
+        SignModel m(scenario == "limits");
+        const bool factorized = scenario == "factorized" || scenario == "limits";
         BCLog::SetLogLevelScreen(BCLog::nothing);
         if (rank) {
             std::vector<double> recv(D + 1);
@@ -120,15 +128,15 @@ int main(int argc, char** argv)
             if (scenario == "pt")
                 m.SetParallelTempering({1., 2., 4.}, chains, 1);
             m.SetRandomSeed(24681);
-            m.SetProposeMultivariate(scenario != "factorized");
+            m.SetProposeMultivariate(!factorized);
             m.SetProposalFunctionDof(0.);
             m.SetNIterationsPreRunMin(4000);
             m.SetNIterationsPreRunMax(6000);
             m.SetNIterationsPreRunCheck(500);
-            m.SetNIterationsPreRunFactorized(scenario == "factorized" ? 0 : 1000);
+            m.SetNIterationsPreRunFactorized(factorized ? 0 : 1000);
             // One joint proposal per sweep against D coordinate proposals: run the
             // multivariate cases longer, for a comparable number of evaluations.
-            const unsigned run = scenario == "factorized" ? 20000 : 200000;
+            const unsigned run = factorized ? 20000 : 200000;
             m.SetNIterationsRun(run);
             // All signs negative: crossing every gap is required.
             m.SetInitialPositions(std::vector<std::vector<double> >(m.GetNChains(), std::vector<double>(D, -1.)));
@@ -145,6 +153,16 @@ int main(int argc, char** argv)
                 }
                 pooled /= chains * m.samples;
                 worst = std::max(worst, std::abs(pooled - exactPositive(i)));
+            }
+            if (factorized) {
+                // Steps are scaled by the allowed width within the limits, so the
+                // wide prior of "limits" adapts exactly like the narrow one. Scaled by
+                // the whole union, the factors would shrink to ~1e-6 and the prerun
+                // would not converge.
+                for (const auto& chain : m.GetScaleFactors())
+                    for (double f : chain)
+                        check(f > 0.1, "factorized step not scaled to the support within the limits");
+                check(m.GetNIterationsPreRun() < 6000, "prerun did not converge");
             }
             std::cout << scenario << ": fewest sign flips of a parameter in a cold chain " << fewest
                       << ", worst |P(c>0) - exact| " << worst << std::endl;

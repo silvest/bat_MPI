@@ -572,8 +572,9 @@ Gap crossing for disjoint flat priors
 -------------------------------------
 A parameter with a BCDisjointFlatPrior (a flat density on a union of disjoint
 intervals, e.g. a sign-gap prior [-1.5,-0.5] U [0.5,1.5]) is proposed in its
-gap-free coordinate u: the intervals laid end to end, u in
-[lowest endpoint, lowest endpoint + total width]. Each interval is a
+gap-free coordinate u: the intervals laid end to end, u (the allowed width
+below x) in [0, total width]; starting at 0 keeps its resolution set by the
+widths, however far from 0 the intervals lie. Each interval is a
 translation of a piece of that range, so the map has unit Jacobian: a flat
 density in u is the prior and a symmetric step in u is a symmetric proposal
 on the union. The Metropolis acceptance is unchanged, chains step straight
@@ -584,9 +585,10 @@ many dimensions has small steps, so chains stayed in the intervals they
 started in. Parallel tempering does not help: only the likelihood is tempered,
 so a gap in the prior is excluded at every temperature.
 
-Factorized steps are scaled by the total allowed width instead of the
-bounding range. Multivariate proposal covariances, including the starting
-diagonal (width^2/12), are learned from samples in the u coordinates; the
+Factorized steps are scaled by the allowed width within the parameter's
+limits instead of the bounding range (support outside the limits is never
+accepted). Multivariate proposal covariances, starting from a diagonal of
+that width^2/12, are learned from samples in the u coordinates; the
 posterior statistics, histograms, trees and mode stay in the original
 coordinates. A proposal cache written before this change holds covariances in
 the original coordinates; reloading one gives a valid but worse-scaled
@@ -596,4 +598,7 @@ CMake exports BAT_HAS_CONTIGUOUS_DISJOINT_PROPOSALS; bat-config --features
 reports contiguous-disjoint-proposals; BCDisjointFlatPrior.h defines the
 macro BAT_HAS_CONTIGUOUS_DISJOINT_PROPOSALS. Disjoint_factorized,
 Disjoint_multivariate and Disjoint_pt start 20 sign-gap parameters with all
-signs negative and check repeated crossings and exact sign probabilities.
+signs negative and check repeated crossings and exact sign probabilities;
+Disjoint_limits repeats the factorized case with priors reaching far beyond
+the parameter limits and checks that the step scale adapts as for the narrow
+prior. The test also checks the coordinate map far from the origin.

@@ -1620,7 +1620,8 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned chain, std::vector<double
             if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(i)) {
                 // Step in the gap-free coordinate, so the move can cross a gap.
                 const double u = prior->ToContiguous(x[i]) + y[I] * scale;
-                within &= prior->GetContiguousLower() <= u && u <= prior->GetContiguousUpper();
+                const std::pair<double, double> range = GetContiguousProposalRange(i);
+                within &= range.first <= u && u <= range.second;
                 x[i] = prior->FromContiguous(u);
             } else
                 x[i] += y[I] * scale;
@@ -1648,11 +1649,11 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned ichain, unsigned ipar, st
     double proposal = ProposalFunction(ichain, ipar);
 
     if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(ipar)) {
-        // Step in the gap-free coordinate, in units of the allowed width.
-        const double u = prior->ToContiguous(x[ipar]) + proposal * prior->GetSupportWidth();
+        // Step in the gap-free coordinate, in units of the allowed width within the limits.
+        const std::pair<double, double> range = GetContiguousProposalRange(ipar);
+        const double u = prior->ToContiguous(x[ipar]) + proposal * (range.second - range.first);
         x[ipar] = prior->FromContiguous(u);
-        return prior->GetContiguousLower() <= u && u <= prior->GetContiguousUpper()
-               && GetParameter(ipar).IsWithinLimits(x[ipar]);
+        return range.first <= u && u <= range.second && GetParameter(ipar).IsWithinLimits(x[ipar]);
     }
 
     // modify the parameter under study
@@ -1671,6 +1672,20 @@ const BCDisjointFlatPrior* BCEngineMCMC::GetContiguousProposalPrior(unsigned par
     // The gap-free coordinate translates each interval: unit Jacobian, so a
     // symmetric step in it is a symmetric proposal on the union.
     return dynamic_cast<const BCDisjointFlatPrior*>(p.GetPrior().get());
+}
+
+// --------------------------------------------------------
+std::pair<double, double> BCEngineMCMC::GetContiguousProposalRange(unsigned parameter) const
+{
+    const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(parameter);
+    if (!prior)
+        throw std::invalid_argument("BCEngineMCMC::GetContiguousProposalRange: parameter has no contiguous coordinate");
+    const BCParameter& p = GetParameter(parameter);
+    std::pair<double, double> range(prior->ToContiguous(p.GetLowerLimit()), prior->ToContiguous(p.GetUpperLimit()));
+    // No support within the limits: fall back to the whole union rather than a zero step.
+    if (!(range.second > range.first))
+        range = std::make_pair(prior->GetContiguousLower(), prior->GetContiguousUpper());
+    return range;
 }
 
 // --------------------------------------------------------
@@ -2324,10 +2339,11 @@ void BCEngineMCMC::InitializeProposalCovariances()
     unsigned I = 0;
     for (unsigned i = 0; i < GetNParameters(); ++i)
         if (!(GetParameter(i).Fixed())) {
-            if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(i))
-                // Flat on the gap-free coordinate the proposal steps in.
-                S0[I][I] = prior->GetSupportWidth() * prior->GetSupportWidth() / 12;
-            else if (GetParameter(i).GetPrior() != NULL) {
+            if (GetContiguousProposalPrior(i)) {
+                // Flat on the gap-free coordinate the proposal steps in, within the limits.
+                const std::pair<double, double> range = GetContiguousProposalRange(i);
+                S0[I][I] = (range.second - range.first) * (range.second - range.first) / 12;
+            } else if (GetParameter(i).GetPrior() != NULL) {
                 S0[I][I] = GetParameter(i).GetPriorVariance();
                 if (!std::isfinite(S0[I][I]))
                     S0[I][I] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;

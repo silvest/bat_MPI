@@ -14,9 +14,10 @@
  * Uniform probability density on a union of disjoint, closed intervals.
  * Each interval's probability is its width divided by the total allowed width.
  *
- * The contiguous coordinate u removes the gaps: u runs over
- * [lowest endpoint, lowest endpoint + total width] and each interval is a
- * translation of a piece of that range. The map has unit Jacobian, so a flat
+ * The contiguous coordinate u removes the gaps: u is the allowed width below
+ * x, so it runs over [0, total width] and each interval is a translation of a
+ * piece of that range. Starting at 0 keeps its resolution set by the widths,
+ * however far from the origin the intervals lie. The map has unit Jacobian, so a flat
  * density in u is this prior, and a symmetric random walk in u is a symmetric
  * proposal on the union. The MCMC uses it to step across the gaps.
  */
@@ -49,9 +50,9 @@ public:
     /** Inverse of ToContiguous, clamped to the union. A u exactly at the joint of
      * two intervals maps to the upper end of the lower one. */
     double FromContiguous(double u) const;
-    /** Range of the contiguous coordinate. */
-    double GetContiguousLower() const { return fIntervals.front().first; }
-    double GetContiguousUpper() const { return static_cast<double>(fIntervals.front().first + fTotalWidth); }
+    /** Range of the contiguous coordinate: [0, total width]. */
+    double GetContiguousLower() const { return 0.; }
+    double GetContiguousUpper() const { return static_cast<double>(fTotalWidth); }
     /** Total allowed width (the length of the contiguous range). */
     double GetSupportWidth() const { return static_cast<double>(fTotalWidth); }
 
