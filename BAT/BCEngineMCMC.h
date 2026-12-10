@@ -49,6 +49,7 @@ class TH2;
 class TTree;
 
 class BCVariable;
+class BCDisjointFlatPrior;
 
 // ---------------------------------------------------------
 
@@ -1458,6 +1459,21 @@ public:
     bool GetProposalPointMetropolis(unsigned chain, unsigned parameter, std::vector<double>& x);
 
     /**
+     * The disjoint flat prior of a free parameter, whose proposals are made in
+     * its gap-free (contiguous) coordinate, or NULL for any other parameter. */
+    const BCDisjointFlatPrior* GetContiguousProposalPrior(unsigned parameter) const;
+
+    /**
+     * Whether any free parameter is proposed in a contiguous coordinate. */
+    bool HasContiguousProposals() const;
+
+    /**
+     * Range of the contiguous coordinate of a parameter with a disjoint flat
+     * prior that lies within the parameter's limits: support outside them is
+     * never accepted, so steps are scaled to the part inside. */
+    std::pair<double, double> GetContiguousProposalRange(unsigned parameter) const;
+
+    /**
      * Generate a new point using the Metropolis algorithm for all chains.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
@@ -1913,6 +1929,22 @@ protected:
     /**
      * Statistics across all Markov chains. */
     BCEngineMCMC::Statistics fMCMCStatistics_AllChains;
+
+    /**
+     * Per-chain parameter statistics in the proposal coordinates (contiguous
+     * coordinates for disjoint flat priors), used to learn multivariate proposal
+     * covariances. Kept only when HasContiguousProposals(); they follow every
+     * reset of fMCMCStatistics through UpdateChainStatistics. */
+    std::vector<BCEngineMCMC::Statistics> fMCMCProposalStatistics;
+
+    /**
+     * Update fMCMCStatistics[chain] and, when needed, fMCMCProposalStatistics[chain]
+     * with the current state of the chain. */
+    void UpdateChainStatistics(unsigned chain);
+
+    /**
+     * Covariance of the chain's samples in the proposal coordinates. */
+    const std::vector<std::vector<double> >& GetProposalCoordinateCovariance(unsigned chain) const;
 
     /**
      * flag for correcting R value for initial sampling variability. */

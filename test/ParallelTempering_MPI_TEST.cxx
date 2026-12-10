@@ -181,7 +181,8 @@ int main(int argc, char** argv) {
             check(m.GetStatistics().n_samples==80000,"hot samples contaminated posterior statistics");
             check(m.GetMarginalizedHistogram(0)->GetEntries()==80000,"hot samples contaminated histogram");
             if (disjoint) {
-                check(m.gapProposals > 0, "no proposals tested the excluded gap");
+                // Steps are taken in the gap-free coordinate, so no proposal lands in the gap.
+                check(m.gapProposals == 0, "a proposal landed in the excluded gap");
                 for (unsigned c = 0; c < m.GetNColdChains(); ++c)
                     check(std::abs(m.positive[c] / m.samples - 2./3.) < .05,
                           "cold chain failed to explore both intervals in proportion to their widths");
