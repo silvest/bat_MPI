@@ -2049,7 +2049,7 @@ double BCEngineMCMC::GetChainTemperature(unsigned chain) const
     return fPT.temperatures.empty() ? 1. : fPT.temperatures.at(chain / GetNColdChains());
 }
 
-void BCEngineMCMC::ResetReplicaExchangeStatistics()
+void BCEngineMCMC::ResetReplicaExchangeStatistics(bool keep_replica_ids)
 {
     const unsigned n = fPT.temperatures.empty() ? 0 : fPT.temperatures.size() - 1;
     fPT.attempts.assign(n, 0);
@@ -2058,18 +2058,24 @@ void BCEngineMCMC::ResetReplicaExchangeStatistics()
     const unsigned slots = GetNChains(), ladders = GetNColdChains();
     fPT.ladder_attempts.assign(n * ladders, 0);
     fPT.ladder_accepts.assign(n * ladders, 0);
-    fPT.replica_ids.resize(slots);
+    // Identities follow configurations. Relabelling them at a phase boundary made
+    // traces show every displaced replica "jump" between temperatures although
+    // no state moved, so only a new run (or a new layout) restarts the labels.
+    const bool keep = keep_replica_ids && fPT.replica_ids.size() == slots;
+    if (!keep) {
+        fPT.replica_ids.resize(slots);
+        for (unsigned c = 0; c < slots; ++c) fPT.replica_ids[c] = c;
+    }
     fPT.journey_stage.assign(slots, 0);
     fPT.journey_start.assign(slots, 0);
     fPT.round_trips.assign(slots, 0);
     fPT.trip_sweeps.assign(slots, 0);
     fPT.min_trip_sweeps.assign(slots, 0);
     fPT.max_trip_sweeps.assign(slots, 0);
-    for (unsigned c = 0; c < slots; ++c) {
-        fPT.replica_ids[c] = c;
-        // Hot-origin replicas must first visit cold before a trip can start.
-        if (GetParallelTempering() && c < ladders) fPT.journey_stage[c] = 1;
-    }
+    // Round trips are counted per phase. Replicas currently at the cold end start a
+    // journey now; all others must first visit cold before a trip can start.
+    if (GetParallelTempering())
+        for (unsigned c = 0; c < ladders; ++c) fPT.journey_stage[fPT.replica_ids[c]] = 1;
 }
 
 void BCEngineMCMC::UpdateReplicaJourneys()
@@ -2961,7 +2967,7 @@ bool BCEngineMCMC::Metropolis()
 
     // set phase and cycle number
     fMCMCPhase = BCEngineMCMC::kMainRun;
-    ResetReplicaExchangeStatistics();
+    ResetReplicaExchangeStatistics(true); // keep identities across the phase boundary
     fMCMCCurrentIteration = 0;
     BeginPTDiagnostics("production");
 

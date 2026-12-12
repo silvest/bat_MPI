@@ -27,7 +27,14 @@ Trip durations are full sampler sweeps, including time waiting at cold.
 They are not per-parameter Iteration counts in factorized runs. Missing
 durations are nan. journey_stage is 0 before the first cold visit, 1 after
 cold but before subsequently reaching hottest, and 2 after hottest until
-returning cold. Replica IDs are local to each production run. Without streaming output the full hot
+returning cold. Replica IDs are assigned when MCMC is initialized (ID = slot)
+and then follow configurations through prerun, warmup and production: phase
+boundaries restart counters, durations and journeys, never the labels, so the
+last trace row of one phase and the first of the next show the same IDs and
+log likelihoods. (Earlier versions relabelled IDs = slots at every phase start,
+which made displaced replicas appear to jump between temperatures there.) At
+a phase start the replica in each cold slot begins a journey; all others must
+first visit cold. Without streaming output the full hot
 path is not saved; round trips are accumulated inside the sampler and
 cannot be reconstructed retrospectively from cold samples alone.
 

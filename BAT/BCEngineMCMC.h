@@ -2052,7 +2052,9 @@ protected:
     void WritePTTemperatureConfiguration() const;
     void ExchangeReplicas();
     void UpdateReplicaJourneys();
-    void ResetReplicaExchangeStatistics();
+    /** Phase boundaries keep replica identities (keep_replica_ids=true) so traces
+     * and trees follow the same configurations; only counters and journeys restart. */
+    void ResetReplicaExchangeStatistics(bool keep_replica_ids = false);
 
     struct PTDiagnosticSlot {
         unsigned long long attempts[2], accepted[2], invalid[2], nonfinite[2];

@@ -271,7 +271,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     // A separate phase uses fresh efficiency counters and journeys. No adaptation,
     // user iteration callbacks, histograms, ROOT draws or convergence statistics.
     for (auto& statistics : fMCMCStatistics) statistics.Reset(false, true);
-    ResetReplicaExchangeStatistics();
+    ResetReplicaExchangeStatistics(true); // keep identities across the phase boundary
     fMCMCPhase = kPreRun;
     fMCMCCurrentIteration = 0;
     fWarmup.fixed_kernel = true;
