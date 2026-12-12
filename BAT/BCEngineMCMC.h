@@ -342,9 +342,12 @@ public:
      * reseeded only after `patience` consecutive flagged evaluations during which its
      * logL did not rise by more than sqrt(d) per evaluation (slow relaxation is not
      * a trap), at most max_per_chain times; sources rotate among unflagged chains.
-     * If most chains are trapped the median is trapped too and nothing is reseeded.
+     * Nothing is reseeded while more than half of the chains are flagged: a basin
+     * holding most chains is not called a trap (with two chains, the lower one may
+     * still copy the other).
      * The copy takes the state and the joint proposal covariance of the source; the
-     * target keeps its scale factors, and its moments are cleared. Reseeding never
+     * target keeps its scale factors. After a reseed the moments of all cold chains
+     * and the saved R-value history restart, so R-values keep equal sample counts. Reseeding never
      * happens after the last adaptive window, during settling or in production, so
      * the production kernel and its detailed balance are unchanged. Every chain still
      * reaching production from a copy is reported in the warmup status; treat

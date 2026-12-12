@@ -649,11 +649,14 @@ every width to be larger by exp(threshold) (7.4x for the default 2). A chain is
 reseeded after `patience` consecutive flagged checks in which its logL did not
 rise by more than sqrt(d) per check (a slowly relaxing chain is not trapped),
 at most `cap` times; a chain stuck again after its cap produces a warning, as
-it may sit in a genuine mode. Sources rotate among unflagged chains. If most
-chains are trapped the median is trapped too, and nothing is reseeded.
+it may sit in a genuine mode. Sources rotate among unflagged chains. Nothing is
+reseeded while more than half of the chains are flagged: a basin holding most
+chains is not called a trap, and a warning asks to inspect the run (with two
+chains the lower one may still copy the other).
 
-The copy is the same as for ladders (state and covariance; scale factors stay;
-moments cleared). In PT the new cold occupant starts a journey and its link to
+The copy is the same as for ladders (state and covariance; scale factors stay).
+After a chain reseed the moments of all cold chains and the saved R-value
+history restart, so later R-values compare equal sample counts. In PT the new cold occupant starts a journey and its link to
 T_1 restarts its swap counts, so the ladder pass repairs the hot slots above it
 at later checks once their exchanges with the new cold state fail.
 
@@ -667,7 +670,8 @@ long enough for copies to decorrelate. Discarded-prerun arguments for detailed
 balance are as above. Disabled by default.
 
 Regression tests: PT_reseed_unit (patience, spacing, cap, relaxation, trapped
-majority, phase and policy guards), PT_reseed_chains (one of four ordinary
+majority with odd and even groups, source rotation, moment and R-value history
+restart, phase and policy guards), PT_reseed_chains (one of four ordinary
 chains trapped) and PT_reseed_cold (a whole PT ladder trapped: its cold slot is
 reseeded across ladders, then its hot slots by the ladder pass).
 

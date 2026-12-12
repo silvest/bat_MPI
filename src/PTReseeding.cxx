@@ -247,7 +247,17 @@ unsigned BCEngineMCMC::ReseedStuckChains()
     }
     std::vector<unsigned> healthy;
     for (unsigned c = 0; c < group; ++c) if (!flagged[c]) healthy.push_back(c);
-    if (healthy.empty()) return 0;
+    // With an even number of others the median averages a trapped and a healthy value,
+    // so trapped chains can be flagged even when they are the majority. A basin holding
+    // most chains is not called a trap: reseed only while flagged chains are a minority
+    // (with two chains, the lower one may still copy the other).
+    if (2 * (group - healthy.size()) > group) {
+        for (unsigned c = 0; c < group; ++c)
+            if (fChainReseed.stuck_checks[c] == fChainReseed.patience)
+                BCLog::OutWarning(Form("Chain %u is far below the others, but most chains are flagged; nothing is reseeded. "
+                                       "Inspect the chains: the run may be multimodal.", c));
+        return 0;
+    }
 
     unsigned reseeds = 0;
     for (unsigned c = 0; c < group; ++c) {
@@ -259,7 +269,7 @@ unsigned BCEngineMCMC::ReseedStuckChains()
             continue;
         }
         // Rotate sources so that several stuck chains do not all copy the same one.
-        const unsigned source = healthy[(c + fWarmup.status.chain_reseeds) % healthy.size()];
+        const unsigned source = healthy[fWarmup.status.chain_reseeds % healthy.size()];
         const double before = logL[c];
         const unsigned checks = fChainReseed.stuck_checks[c];
         CopyReplicaState(source, c);
@@ -283,6 +293,15 @@ unsigned BCEngineMCMC::ReseedStuckChains()
                                fMCMCCurrentIteration, GetParallelTempering() ? "cold slot" : "chain", c, source,
                                before, fMCMCStates[c].log_likelihood, gap[c], limit, checks));
         WriteReseedEvent("chain", c, source, before, gap[c], limit, 0, 0, checks, false);
+    }
+    if (reseeds) {
+        // R-values and their saved history normalize every cold chain by chain 0's sample
+        // count: restart the shared moment window so that all cold chains stay equal.
+        for (unsigned c = 0; c < group; ++c) {
+            fMCMCStatistics[c].Reset(false, false);
+            if (c < fMCMCProposalStatistics.size()) fMCMCProposalStatistics[c].Reset(false, false);
+        }
+        ClearRValueHistory();
     }
     return reseeds;
 }

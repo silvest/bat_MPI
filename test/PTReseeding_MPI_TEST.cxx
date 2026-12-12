@@ -75,8 +75,8 @@ public:
         fMCMCPhase = kPreRun; fWarmup.status.stage = "adapting";
         InitializePreRunReseeding();
     }
-    void startChains(unsigned patience, unsigned cap) {
-        SetNChains(4); SetProposeMultivariate(true);
+    void startChains(unsigned patience, unsigned cap, unsigned chains = 4) {
+        SetNChains(chains); SetProposeMultivariate(true);
         SetPreRunPolicy(kPreRunStaged, 10);
         SetPreRunChainReseeding(true, 2., patience, cap);
         SetNIterationsPreRunCheck(20);
@@ -92,6 +92,11 @@ public:
         InitializePreRunReseeding();
     }
     unsigned reseedChainsAt(int sweep) { fMCMCCurrentIteration = sweep; return ReseedStuckChains(); }
+    void fillMoments(unsigned samples) {
+        for (unsigned c = 0; c < GetNChains(); ++c) fMCMCStatistics[c].n_samples = samples + c;
+        fRValueHistory.samples = 99;
+    }
+    unsigned samples(unsigned c) const { return fMCMCStatistics[c].n_samples; }
     ChainState& state(unsigned c) { return fMCMCStates[c]; }
     void swaps(unsigned edge, unsigned long long attempts, unsigned long long accepts) {
         fPT.ladder_attempts[edge] = attempts; fPT.ladder_accepts[edge] = accepts;
@@ -152,9 +157,13 @@ static void unitChains()
 {
     TwoBasin m; m.startChains(2, 1);
     m.state(3).parameters.assign(D, -C); m.state(3).log_likelihood = -B;
+    m.fillMoments(7);
     check(m.reseedChainsAt(20) == 0, "reseeded before the patience was exhausted");
     check(m.reseedChainsAt(30) == 0, "evaluated twice within one check interval");
+    check(m.samples(0) == 7 && m.GetPreRunRValueHistorySamples() == 99, "moments cleared without a reseed");
     check(m.reseedChainsAt(40) == 1, "persistently stuck chain not reseeded");
+    for (unsigned c = 0; c < 4; ++c) check(m.samples(c) == 0, "cold-chain moment windows not restarted together");
+    check(m.GetPreRunRValueHistorySamples() == 0, "R-value history kept across a chain reseed");
     check(m.state(3).parameters == m.state(0).parameters && m.state(3).log_likelihood == m.state(0).log_likelihood,
           "stuck chain did not copy the first healthy source");
     for (unsigned i = 0; i < D; ++i) for (unsigned j = 0; j < D; ++j)
@@ -170,10 +179,24 @@ static void unitChains()
     check(m.reseedChainsAt(180) == 0, "patience restarted incorrectly");
     check(m.reseedChainsAt(200) == 1 && m.state(2).log_likelihood > -10., "stalled chain not reseeded");
     check(m.GetPreRunStatus().chain_reseeds == 2, "chain reseed count wrong");
-    // A trapped majority defines the median: nothing is reseeded.
+    // Two stuck chains at once copy different healthy sources.
+    TwoBasin pair; pair.startChains(1, 1);
+    for (unsigned c = 2; c < 4; ++c) { pair.state(c).parameters.assign(D, -C); pair.state(c).log_likelihood = -B; }
+    check(pair.reseedChainsAt(20) == 2, "a flagged half was not reseeded");
+    check(pair.state(2).parameters == pair.state(0).parameters && pair.state(3).parameters == pair.state(1).parameters,
+          "reseed sources did not rotate");
+    // A trapped majority is not reseeded: even group (median of others trapped) and odd
+    // group (median of others averages a trapped and the healthy chain).
     TwoBasin most; most.startChains(1, 5);
     for (unsigned c = 1; c < 4; ++c) most.state(c).log_likelihood = -B;
     for (int sweep = 20; sweep <= 100; sweep += 20) check(most.reseedChainsAt(sweep) == 0, "a trapped majority overrode the healthy chain");
+    TwoBasin odd; odd.startChains(1, 5, 3);
+    for (unsigned c = 1; c < 3; ++c) odd.state(c).log_likelihood = -B;
+    for (int sweep = 20; sweep <= 100; sweep += 20) check(odd.reseedChainsAt(sweep) == 0, "a trapped majority of three was reseeded");
+    // Two chains: the lower one may copy the other.
+    TwoBasin two; two.startChains(1, 1, 2);
+    two.state(1).log_likelihood = -B;
+    check(two.reseedChainsAt(20) == 1 && two.state(1).log_likelihood == two.state(0).log_likelihood, "lower of two chains not reseeded");
     most.setPhase(BCEngineMCMC::kMainRun, false);
     bool refused = false; try { most.reseedChainsAt(120); } catch (const std::logic_error&) { refused = true; }
     check(refused, "chain reseeding allowed outside the adaptive prerun");
@@ -183,7 +206,8 @@ static void unitChains()
     check(rejected && legacy.GetPreRunStatus().stage == "not_started", "legacy prerun accepted chain reseeding");
     bool invalid = false; try { TwoBasin().SetPreRunChainReseeding(true, 2., 0); } catch (const std::invalid_argument&) { invalid = true; }
     check(invalid, "zero patience accepted");
-    std::cout << "PASS unit chains: patience, spacing, cap, relaxation, majority, phase and policy guards" << std::endl;
+    std::cout << "PASS unit chains: patience, spacing, cap, relaxation, rotation, moment restart, odd/even majority, "
+                 "phase and policy guards" << std::endl;
 }
 
 static std::vector<std::map<std::string, std::string>> rows(const std::string& path)
