@@ -584,7 +584,7 @@ at every temperature above some threshold. Reseeding repairs the ladder during
 the discarded adaptive prerun:
 
   model.SetPTPreRunReseeding(true, 10., 20);  // threshold c, min swap attempts
-  model.SetPTPreRunReseedingOutput("fit_pt_reseeds.csv");  // optional
+  model.SetPreRunReseedingOutput("fit_pt_reseeds.csv");  // optional, both modes
 
 At the end of every adaptive prerun check window (this includes every
 temperature-adaptation checkpoint) each ladder is walked up from its cold
@@ -616,8 +616,9 @@ like any other adaptation, and not detailed balance.
 Disabled by default, so existing runs are unchanged. The warmup status adds
 replica_reseeding, replica_reseeds and last_replica_reseed. Each event is
 logged and written to the history CSV (default <prefix>pt_reseeds.csv with
-streaming diagnostics): sweep, ladder, slot, T, source slot/T, replica,
-logL before/after, gap, limit, swap attempts/accepts and a cascade flag.
+streaming diagnostics): kind (ladder or chain), sweep, ladder, slot, T, source
+slot/T, replica, logL before/after, gap, limit, swap attempts/accepts,
+consecutive stuck checks (chain kind) and a cascade flag.
 Prerun state traces show the jump; the analyzer reports the count in
 summary.json. If a hot slot is reseeded at every check, the trap is
 entropically favoured at that temperature: inspect the tempered targets
@@ -628,6 +629,47 @@ two-basin target behind a likelihood wall: without reseeding the hot slots stay
 in the bad basin through production; with it they are reseeded only during
 prerun, the production ladder exchanges across the former gap, and trace IDs
 are continuous across phase boundaries.
+
+Optional prerun reseeding of whole chains (ordinary MCMC and PT cold slots)
+---------------------------------------------------------------------------
+Ordinary multi-chain runs can leave a whole chain in a poor basin, and in PT a
+whole ladder, cold slot included, can be trapped; the ladder pass above never
+changes cold slots. Chain reseeding compares chains with each other (without PT:
+all chains; with PT: the cold slots of the independent ladders):
+
+  model.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 2000);  // required
+  model.SetPreRunChainReseeding(true, 2., 3, 1);  // threshold, patience, cap
+
+Every NIterationsPreRunCheck sweeps of the adaptive prerun, chain c is flagged when
+  median over the other chains of logL - logL(c) > threshold * d.
+There is no exchange to show that a link is cut, so the gate is stricter than
+the ladder one and scales with d rather than sqrt(d): a lower mode can carry
+comparable posterior mass only if it is wider, and a gap of threshold*d needs
+every width to be larger by exp(threshold) (7.4x for the default 2). A chain is
+reseeded after `patience` consecutive flagged checks in which its logL did not
+rise by more than sqrt(d) per check (a slowly relaxing chain is not trapped),
+at most `cap` times; a chain stuck again after its cap produces a warning, as
+it may sit in a genuine mode. Sources rotate among unflagged chains. If most
+chains are trapped the median is trapped too, and nothing is reseeded.
+
+The copy is the same as for ladders (state and covariance; scale factors stay;
+moments cleared). In PT the new cold occupant starts a journey and its link to
+T_1 restarts its swap counts, so the ladder pass repairs the hot slots above it
+at later checks once their exchanges with the new cold state fail.
+
+The staged policy with positive settling is required, and MetropolisPreRun
+rejects anything else: a copied chain starts correlated with its source, so
+legacy R-hat early stopping would be optimistic. For the same reason, each chain
+reseed is reported (chain_reseeding, chain_reseeds, last_chain_reseed in the
+warmup status; kind=chain in the history; an issue line in the analyzer when PT
+streaming is on): weigh between-chain diagnostics accordingly and keep settling
+long enough for copies to decorrelate. Discarded-prerun arguments for detailed
+balance are as above. Disabled by default.
+
+Regression tests: PT_reseed_unit (patience, spacing, cap, relaxation, trapped
+majority, phase and policy guards), PT_reseed_chains (one of four ordinary
+chains trapped) and PT_reseed_cold (a whole PT ladder trapped: its cold slot is
+reseeded across ladders, then its hot slots by the ladder pass).
 
 
 Gap crossing for disjoint flat priors

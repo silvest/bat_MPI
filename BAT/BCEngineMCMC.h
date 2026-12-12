@@ -330,9 +330,33 @@ public:
     void SetPTPreRunReseeding(bool enabled = true, double threshold = 10.,
                               unsigned min_swap_attempts = 20);
     bool GetPTPreRunReseeding() const { return fPTReseed.enabled; }
-    /** Optional reseed event CSV; defaults to prefix + "pt_reseeds.csv" with PT diagnostics.
-     * Not copied with an engine. */
-    void SetPTPreRunReseedingOutput(const std::string& filename);
+    /** Optional prerun-only reseeding of whole chains stuck far below the others, for
+     * ordinary multi-chain MCMC and for the cold slots of independent PT ladders.
+     * Requires the staged prerun policy with positive settling: a copied chain
+     * starts correlated with its source, so legacy R-hat stopping would be optimistic.
+     * Every NIterationsPreRunCheck sweeps of the adaptive prerun, chain c is flagged when
+     *   median_{c' != c} logL(c') - logL(c) > threshold * d,  d = number of free parameters.
+     * Without exchanges, logL is the only evidence, and a lower mode can still carry
+     * comparable posterior mass if it is wider: a gap of threshold*d requires every
+     * width to be exp(threshold) times larger (7.4x at the default 2). A chain is
+     * reseeded only after `patience` consecutive flagged evaluations during which its
+     * logL did not rise by more than sqrt(d) per evaluation (slow relaxation is not
+     * a trap), at most max_per_chain times; sources rotate among unflagged chains.
+     * If most chains are trapped the median is trapped too and nothing is reseeded.
+     * The copy takes the state and the joint proposal covariance of the source; the
+     * target keeps its scale factors, and its moments are cleared. Reseeding never
+     * happens after the last adaptive window, during settling or in production, so
+     * the production kernel and its detailed balance are unchanged. Every chain still
+     * reaching production from a copy is reported in the warmup status; treat
+     * between-chain diagnostics accordingly. Disabled by default; configure before
+     * MCMC initialization. */
+    void SetPreRunChainReseeding(bool enabled = true, double threshold = 2.,
+                                 unsigned patience = 3, unsigned max_per_chain = 1);
+    bool GetPreRunChainReseeding() const { return fChainReseed.enabled; }
+    /** Optional reseed event CSV for both modes; defaults to prefix + "pt_reseeds.csv"
+     * with PT diagnostics. Not copied with an engine. */
+    void SetPreRunReseedingOutput(const std::string& filename);
+    void SetPTPreRunReseedingOutput(const std::string& filename) { SetPreRunReseedingOutput(filename); }
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -389,6 +413,8 @@ public:
         unsigned temperature_updates = 0, last_temperature_update = 0;
         bool replica_reseeding = false;
         unsigned replica_reseeds = 0, last_replica_reseed = 0;
+        bool chain_reseeding = false;
+        unsigned chain_reseeds = 0, last_chain_reseed = 0;
     };
     /** Select before initialization. Staged tuning lasts exactly
      * GetNIterationsPreRunMax() sweeps, ignoring the legacy minimum and early-stop
@@ -2086,8 +2112,21 @@ protected:
         // Per-ladder exchange counters at the last examination of each pair.
         std::vector<unsigned long long> base_attempts, base_accepts;
     } fPTReseed;
-    void InitializePTReseeding();
+    struct ChainReseeding {
+        bool enabled = false;
+        double threshold = 2.;
+        unsigned patience = 3, max_per_chain = 1;
+        int last_check = 0;
+        std::vector<unsigned> stuck_checks, reseeds;
+        std::vector<double> last_log_likelihood;
+    } fChainReseed;
+    void InitializePreRunReseeding();
     unsigned ReseedStuckReplicas();
+    unsigned ReseedStuckChains();
+    void CopyReplicaState(unsigned source, unsigned target);
+    void WriteReseedEvent(const char* kind, unsigned target, unsigned source, double before, double gap,
+                          double limit, unsigned long long attempts, unsigned long long accepts,
+                          unsigned stuck_checks, bool cascade) const;
     void ExchangeReplicas();
     void UpdateReplicaJourneys();
     /** Phase boundaries keep replica identities (keep_replica_ids=true) so traces

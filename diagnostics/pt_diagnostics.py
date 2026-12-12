@@ -111,7 +111,7 @@ def analyze_streams(prefixes, output, no_plots=False, trace_points=2000):
                             'adaptation_zero_acceptance', 'settling_efficiency_outliers', 'settling_zero_acceptance',
                             'factorized_scale_updates', 'joint_scale_updates',
                             'temperature_updates', 'last_temperature_update',
-                            'replica_reseeds', 'last_replica_reseed'):
+                            'replica_reseeds', 'last_replica_reseed', 'chain_reseeds', 'last_chain_reseed'):
                     if key in status:
                         status[key] = number(status, key, True)
                         if status[key] < 0: raise ValueError(f'Negative warmup status counter: {key}')
@@ -121,7 +121,8 @@ def analyze_streams(prefixes, output, no_plots=False, trace_points=2000):
                         if not math.isfinite(status[key]): raise ValueError(f'Nonfinite warmup scale setting: {key}')
                 for key in ('adaptation_complete', 'settling_complete', 'proposal_loaded',
                             'legacy_rvalue_checked', 'legacy_rvalue_passed', 'posterior_convergence_assessed',
-                            'temperature_adaptation', 'temperatures_frozen', 'replica_reseeding'):
+                            'temperature_adaptation', 'temperatures_frozen', 'replica_reseeding',
+                            'chain_reseeding'):
                     if key in status:
                         if status[key] not in ('0', '1'): raise ValueError(f'Invalid warmup status flag: {key}')
                         status[key] = status[key] == '1'
@@ -132,12 +133,18 @@ def analyze_streams(prefixes, output, no_plots=False, trace_points=2000):
                         frozen=status.get('temperatures_frozen', False),
                         history=str(prefix) + 'pt_temperature_adaptation.csv',
                         note='Prerun block tables retain the actual temperatures used in each block; production uses the frozen ladder.')
-                if status.get('replica_reseeding'):
+                if status.get('replica_reseeding') or status.get('chain_reseeding'):
                     run_info['replica_reseeding'] = dict(
                         reseeds=status.get('replica_reseeds', 0),
                         last_sweep=status.get('last_replica_reseed', 0),
+                        chain_reseeds=status.get('chain_reseeds', 0),
+                        last_chain_sweep=status.get('last_chain_reseed', 0),
                         history=str(prefix) + 'pt_reseeds.csv',
-                        note='Prerun only: stuck hot slots copied their colder neighbour; prerun traces show these jumps, production is unaffected.')
+                        note='Prerun only: stuck slots copied a colder neighbour (ladder) or another chain/cold slot (chain); '
+                             'prerun traces show these jumps. Chains copied from another start production correlated with '
+                             'their source: weigh between-chain diagnostics accordingly.')
+                    if status.get('chain_reseeds', 0):
+                        issues.append(f"run {run}: {status['chain_reseeds']} chain(s)/cold slot(s) were reseeded from another chain during prerun")
             if not phases.get(preferred, {}).get('completed', False):
                 issues.append(f"run {run}: {preferred} interrupted or still running; using committed sweeps through {phases.get(preferred, {}).get('last_sweep', 0)}")
             # Copy full committed block tables in a streaming pass. Only compact

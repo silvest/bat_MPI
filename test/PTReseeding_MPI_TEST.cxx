@@ -3,6 +3,9 @@
 //   unit     : direct checks of the copy (state, covariance x T ratio, Cholesky) and phase guards
 //   fixed    : full MPI run on a fixed ladder; control run without reseeding stays stuck
 //   adaptive : the same with temperature adaptation
+//   chains   : ordinary MCMC, one of four chains starts in the bad basin (chain reseeding)
+//   cold     : PT with a whole ladder in the bad basin: its cold slot copies another
+//              ladder's (chain reseeding), then the ladder pass repairs its hot slots
 #include <BAT/BCModel.h>
 #include <BAT/BCLog.h>
 #include <TDecompChol.h>
@@ -70,8 +73,25 @@ public:
         }
         CalculateCholeskyDecompositions();
         fMCMCPhase = kPreRun; fWarmup.status.stage = "adapting";
-        InitializePTReseeding();
+        InitializePreRunReseeding();
     }
+    void startChains(unsigned patience, unsigned cap) {
+        SetNChains(4); SetProposeMultivariate(true);
+        SetPreRunPolicy(kPreRunStaged, 10);
+        SetPreRunChainReseeding(true, 2., patience, cap);
+        SetNIterationsPreRunCheck(20);
+        MCMCInitialize();
+        InitializeProposalCovariances();
+        for (unsigned c = 0; c < GetNChains(); ++c) {
+            fMCMCStates[c].parameters.assign(D, C - c);
+            fMCMCStates[c].log_likelihood = fMCMCStates[c].log_probability = -2. - .1*c;
+            fMCMCStates[c].log_prior = 0.;
+        }
+        CalculateCholeskyDecompositions();
+        fMCMCPhase = kPreRun; fWarmup.status.stage = "adapting";
+        InitializePreRunReseeding();
+    }
+    unsigned reseedChainsAt(int sweep) { fMCMCCurrentIteration = sweep; return ReseedStuckChains(); }
     ChainState& state(unsigned c) { return fMCMCStates[c]; }
     void swaps(unsigned edge, unsigned long long attempts, unsigned long long accepts) {
         fPT.ladder_attempts[edge] = attempts; fPT.ladder_accepts[edge] = accepts;
@@ -120,12 +140,50 @@ static void unit()
         bool refused = false; try { m.reseed(); } catch (const std::logic_error&) { refused = true; }
         check(refused, "reseeding allowed outside the adaptive prerun");
     }
-    TwoBasin off; check(!off.GetPTPreRunReseeding(), "reseeding must be disabled by default");
+    TwoBasin off; check(!off.GetPTPreRunReseeding() && !off.GetPreRunChainReseeding(), "reseeding must be disabled by default");
     bool late = false; try { m.SetPTPreRunReseeding(false); } catch (const std::logic_error&) { late = true; }
     check(late, "reseeding reconfigured after initialization");
     bool invalid = false; try { off.SetPTPreRunReseeding(true, -1.); } catch (const std::invalid_argument&) { invalid = true; }
     check(invalid, "negative threshold accepted");
     std::cout << "PASS unit: copy, covariance/Cholesky scaling, cascade, accumulation, phase guards, defaults" << std::endl;
+}
+
+static void unitChains()
+{
+    TwoBasin m; m.startChains(2, 1);
+    m.state(3).parameters.assign(D, -C); m.state(3).log_likelihood = -B;
+    check(m.reseedChainsAt(20) == 0, "reseeded before the patience was exhausted");
+    check(m.reseedChainsAt(30) == 0, "evaluated twice within one check interval");
+    check(m.reseedChainsAt(40) == 1, "persistently stuck chain not reseeded");
+    check(m.state(3).parameters == m.state(0).parameters && m.state(3).log_likelihood == m.state(0).log_likelihood,
+          "stuck chain did not copy the first healthy source");
+    for (unsigned i = 0; i < D; ++i) for (unsigned j = 0; j < D; ++j)
+        check(m.cov(3)[i][j] == m.cov(0)[i][j], "same-temperature covariance not copied unchanged");
+    check(m.GetPreRunStatus().chain_reseeds == 1 && m.GetPreRunStatus().last_chain_reseed == 40, "chain reseed not counted");
+    // Stuck again: the per-chain cap stops further copies.
+    m.state(3).log_likelihood = -B;
+    check(m.reseedChainsAt(60) == 0 && m.reseedChainsAt(80) == 0 && m.reseedChainsAt(100) == 0, "per-chain cap ignored");
+    // A chain that is still climbing is not trapped.
+    m.state(2).log_likelihood = -B; m.reseedChainsAt(120);
+    m.state(2).log_likelihood = -B + 10.; m.reseedChainsAt(140);
+    m.state(2).log_likelihood = -B + 20.; check(m.reseedChainsAt(160) == 0, "relaxing chain reseeded");
+    check(m.reseedChainsAt(180) == 0, "patience restarted incorrectly");
+    check(m.reseedChainsAt(200) == 1 && m.state(2).log_likelihood > -10., "stalled chain not reseeded");
+    check(m.GetPreRunStatus().chain_reseeds == 2, "chain reseed count wrong");
+    // A trapped majority defines the median: nothing is reseeded.
+    TwoBasin most; most.startChains(1, 5);
+    for (unsigned c = 1; c < 4; ++c) most.state(c).log_likelihood = -B;
+    for (int sweep = 20; sweep <= 100; sweep += 20) check(most.reseedChainsAt(sweep) == 0, "a trapped majority overrode the healthy chain");
+    most.setPhase(BCEngineMCMC::kMainRun, false);
+    bool refused = false; try { most.reseedChainsAt(120); } catch (const std::logic_error&) { refused = true; }
+    check(refused, "chain reseeding allowed outside the adaptive prerun");
+    // Legacy prerun stopping would trust R-hat of copied chains: refused before initialization.
+    TwoBasin legacy; legacy.SetNChains(3); legacy.SetPreRunChainReseeding(true);
+    bool rejected = false; try { legacy.MetropolisPreRun(); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && legacy.GetPreRunStatus().stage == "not_started", "legacy prerun accepted chain reseeding");
+    bool invalid = false; try { TwoBasin().SetPreRunChainReseeding(true, 2., 0); } catch (const std::invalid_argument&) { invalid = true; }
+    check(invalid, "zero patience accepted");
+    std::cout << "PASS unit chains: patience, spacing, cap, relaxation, majority, phase and policy guards" << std::endl;
 }
 
 static std::vector<std::map<std::string, std::string>> rows(const std::string& path)
@@ -164,14 +222,14 @@ static void configure(TwoBasin& m, bool adaptive, const std::string& prefix)
 }
 
 // The last trace of one phase and the first of the next see the same states and labels.
-static void identities(const std::string& prefix)
+static void identities(const std::string& prefix, unsigned slots = 8)
 {
     std::map<std::string, std::vector<std::map<std::string, std::string>>> at;
     for (const auto& r : rows(prefix + "pt_states.csv")) at[r.at("phase") + ":" + r.at("sweep")].push_back(r);
     for (auto boundary : {std::make_pair("prerun:600", "warmup:0"), std::make_pair("warmup:200", "production:0")}) {
         const auto& before = at[boundary.first]; const auto& after = at[boundary.second];
-        check(before.size() == 8 && after.size() == 8, std::string("missing trace at ") + boundary.first);
-        for (unsigned c = 0; c < 8; ++c)
+        check(before.size() == slots && after.size() == slots, std::string("missing trace at ") + boundary.first);
+        for (unsigned c = 0; c < slots; ++c)
             check(before[c].at("slot") == after[c].at("slot") && before[c].at("replica") == after[c].at("replica") &&
                   before[c].at("log_likelihood") == after[c].at("log_likelihood"),
                   std::string("replica relabelled across ") + boundary.first + " -> " + boundary.second);
@@ -227,6 +285,72 @@ static void run(bool adaptive)
               << status.replica_reseeds << " times; control stays stuck; identities continuous" << std::endl;
 }
 
+static void configureChains(TwoBasin& m, bool pt, const std::string& prefix)
+{
+    const std::vector<double> temperatures{1., 2., 4., 8.};
+    const unsigned chains = pt ? 3 : 4; // PT: ladders
+    if (pt) m.SetParallelTempering(temperatures, chains, 2); else m.SetNChains(chains);
+    m.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 200);
+    m.SetScaleAdaptation(BCEngineMCMC::kScaleSmooth);
+    m.SetProposeMultivariate(true); m.SetNIterationsPreRunFactorized(100);
+    m.SetNIterationsPreRunCheck(20); m.SetNIterationsPreRunMax(600);
+    m.SetNIterationsRun(1000); m.SetNLag(1); m.SetRandomSeed(3141);
+    m.SetProposalFunctionDof(0.);
+    // The last chain (PT: every slot of the last ladder) starts in the bad basin.
+    std::vector<std::vector<double>> start;
+    for (unsigned c = 0; c < m.GetNChains(); ++c)
+        start.push_back(std::vector<double>(D, c % chains == chains-1 ? -C : C));
+    m.SetInitialPositions(start);
+    if (pt) m.SetPTDiagnosticsOutput(prefix, 100, 20);
+    m.SetPreRunReseedingOutput(prefix + "reseeds.csv");
+    m.SetPreRunStatusOutput(prefix + "warmup_status.csv");
+}
+
+static void runChains(bool pt)
+{
+    const std::string name = pt ? "cold" : "chains";
+    const unsigned stuck = pt ? 2 : 3;
+    {
+        TwoBasin control; configureChains(control, pt, "reseed_off_" + name + "_");
+        control.MarginalizeAll(BCIntegrate::kMargMetropolis);
+        check(control.GetPreRunStatus().chain_reseeds == 0, "chain reseeding happened while disabled");
+        for (unsigned c = 0; c < control.GetNChains(); ++c)
+            check(TwoBasin::good(control.GetChainState(c).parameters) == (c % (stuck+1) != stuck),
+                  "control: the trapped chain escaped or a healthy one fell in");
+    }
+    const std::string prefix = "reseed_on_" + name + "_";
+    TwoBasin m; configureChains(m, pt, prefix);
+    m.SetPreRunChainReseeding(true, 2., 3, 1);
+    if (pt) m.SetPTPreRunReseeding(true, 10., 5);
+    m.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    const auto& status = m.GetPreRunStatus();
+    check(status.chain_reseeding && status.chain_reseeds == 1, "trapped chain not reseeded exactly once");
+    check(status.last_chain_reseed >= 60 && status.last_chain_reseed < 600, "chain reseed before patience or after prerun");
+    if (pt) check(status.replica_reseeds == 3, "hot slots of the repaired ladder not reseeded from its new cold slot");
+    check(m.settling_seen && m.reseeds_at_settling == status.replica_reseeds && m.late_calls > 0, "reseed after prerun");
+    for (unsigned c = 0; c < m.GetNChains(); ++c) {
+        check(m.good_at_settling[c], "a slot entered settling in the bad basin");
+        check(TwoBasin::good(m.GetChainState(c).parameters), "a slot ended production in the bad basin");
+    }
+    const auto events = rows(prefix + "reseeds.csv");
+    check(events.size() == status.chain_reseeds + status.replica_reseeds, "reseed history and status disagree");
+    unsigned chain_events = 0;
+    for (const auto& e : events) {
+        check(std::stoi(e.at("sweep")) < 600 && std::stod(e.at("log_likelihood_after")) > -200., "bad reseed event");
+        if (e.at("kind") == "chain") {
+            ++chain_events;
+            check(std::stoul(e.at("slot")) == stuck && std::stoul(e.at("source_slot")) != stuck &&
+                  std::stoul(e.at("stuck_checks")) >= 3 && std::stod(e.at("temperature")) == 1., "wrong chain reseed event");
+        } else check(e.at("kind") == "ladder" && std::stoul(e.at("slot")) % 3 == stuck, "wrong ladder reseed event");
+    }
+    check(chain_events == 1, "chain reseed event missing");
+    const auto warmup = rows(prefix + "warmup_status.csv").at(0);
+    check(warmup.at("chain_reseeding") == "1" && warmup.at("chain_reseeds") == "1", "warmup status lacks chain reseeds");
+    if (pt) { check(m.GetSwapAccepts()[0] > 0, "repaired ladder does not exchange"); identities(prefix, 12); }
+    std::cout << "PASS " << name << ": trapped " << (pt ? "ladder's cold slot" : "chain") << " reseeded once during prerun"
+              << (pt ? ", its hot slots repaired by the ladder pass" : "") << "; control stays trapped" << std::endl;
+}
+
 int main(int argc, char** argv)
 {
     MPI_Init(&argc, &argv);
@@ -243,8 +367,9 @@ int main(int argc, char** argv)
                 MPI_Gather(&value, 1, MPI_DOUBLE, nullptr, 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
             }
         } else {
-            if (mode == "unit") unit();
+            if (mode == "unit") { unit(); unitChains(); }
             else if (mode == "fixed" || mode == "adaptive") { run(mode == "adaptive"); }
+            else if (mode == "chains" || mode == "cold") { runChains(mode == "cold"); }
             else throw std::invalid_argument("unknown mode " + mode);
             std::vector<double> stop(size*(D+1), 0.); double recv[D+1];
             for (int i = 1; i < size; ++i) stop[i*(D+1)] = -1.;

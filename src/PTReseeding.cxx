@@ -1,11 +1,17 @@
-// Prerun-only reseeding of parallel-tempering replicas that are cut off from the
-// cold end of their ladder. Uses no likelihood evaluations and no random numbers.
+// Prerun-only reseeding of chains and parallel-tempering replicas left stuck far
+// from the posterior. Uses no likelihood evaluations and no random numbers.
+//
+// Two independent options:
+//  - ladder (PT) reseeding: slot k of a ladder copies slot k-1 when the link between
+//    them is cut (no accepted exchange) and slot k is far below;
+//  - chain reseeding: a whole chain (or the cold slot of a PT ladder) copies another
+//    chain when it stays far below the median of the others.
 //
 // Why this is safe: it runs only between adaptive prerun check windows. All prerun
 // (and settling) samples are discarded, and the production kernel is a fixed
-// Metropolis + replica-exchange kernel that preserves the tempered targets whatever
-// its starting point. Reseeding therefore changes only where production starts and
-// the proposal it uses, like any other prerun adaptation, never detailed balance.
+// Metropolis (+ replica-exchange) kernel that preserves its targets whatever its
+// starting point. Reseeding therefore changes only where production starts and the
+// proposal it uses, like any other prerun adaptation, never detailed balance.
 #include "BCEngineMCMC.h"
 #include "BCLog.h"
 #include <TDecompChol.h>
@@ -15,6 +21,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <locale>
 #include <stdexcept>
 
@@ -30,40 +37,126 @@ void BCEngineMCMC::SetPTPreRunReseeding(bool enabled, double threshold, unsigned
     ResetPreRunStatus();
 }
 
-void BCEngineMCMC::SetPTPreRunReseedingOutput(const std::string& filename)
+void BCEngineMCMC::SetPreRunChainReseeding(bool enabled, double threshold, unsigned patience,
+                                           unsigned max_per_chain)
 {
     if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
-        throw std::logic_error("Configure PT replica reseeding output before MCMC initialization");
+        throw std::logic_error("Configure chain reseeding before MCMC initialization");
+    if (!std::isfinite(threshold) || threshold <= 0. || !patience || !max_per_chain)
+        throw std::invalid_argument("Chain reseeding needs a positive finite threshold, patience and per-chain cap");
+    fChainReseed.enabled = enabled;
+    fChainReseed.threshold = threshold;
+    fChainReseed.patience = patience;
+    fChainReseed.max_per_chain = max_per_chain;
+    ResetPreRunStatus();
+}
+
+void BCEngineMCMC::SetPreRunReseedingOutput(const std::string& filename)
+{
+    if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
+        throw std::logic_error("Configure reseeding output before MCMC initialization");
     fPTReseed.output = filename;
 }
 
-void BCEngineMCMC::InitializePTReseeding()
+void BCEngineMCMC::InitializePreRunReseeding()
 {
     fPTReseed.base_attempts = fPT.ladder_attempts;
     fPTReseed.base_accepts = fPT.ladder_accepts;
-    if (!fPTReseed.enabled) {
+    const unsigned group = GetNColdChains();
+    fChainReseed.last_check = 0;
+    fChainReseed.stuck_checks.assign(group, 0);
+    fChainReseed.reseeds.assign(group, 0);
+    fChainReseed.last_log_likelihood.assign(group, std::numeric_limits<double>::quiet_NaN());
+
+    const bool ladder = fPTReseed.enabled && GetParallelTempering();
+    const bool chains = fChainReseed.enabled && group > 1;
+    if (fPTReseed.enabled && !GetParallelTempering())
+        BCLog::OutWarning("PT replica reseeding was requested without parallel tempering; it is ignored.");
+    if (fChainReseed.enabled && group < 2)
+        BCLog::OutWarning("Chain reseeding needs at least two chains (PT: two ladders); it is ignored.");
+    if (!ladder && !chains) {
         // Do not leave a previous run's events next to this run's diagnostics.
         if (!fPTDiagnostics.prefix.empty()) std::remove((fPTDiagnostics.prefix + "pt_reseeds.csv").c_str());
-        return;
-    }
-    if (!GetParallelTempering()) {
-        BCLog::OutWarning("PT replica reseeding was requested without parallel tempering; it is ignored.");
         return;
     }
     if (fPTReseed.output.empty() && !fPTDiagnostics.prefix.empty())
         fPTReseed.output = fPTDiagnostics.prefix + "pt_reseeds.csv";
     if (!fPTReseed.output.empty()) {
         std::ofstream out(fPTReseed.output.c_str(), std::ios::trunc);
-        if (!out) throw std::runtime_error("Cannot open PT reseed history: " + fPTReseed.output);
-        out << "sweep,ladder,slot,temperature,source_slot,source_temperature,replica,"
+        if (!out) throw std::runtime_error("Cannot open reseed history: " + fPTReseed.output);
+        out << "kind,sweep,ladder,slot,temperature,source_slot,source_temperature,replica,"
                "log_likelihood_before,log_likelihood_after,log_likelihood_gap,gap_limit,"
-               "swap_attempts,swap_accepts,cascade\n";
+               "swap_attempts,swap_accepts,stuck_checks,cascade\n";
         out.close();
-        if (!out) throw std::runtime_error("Cannot write PT reseed history: " + fPTReseed.output);
+        if (!out) throw std::runtime_error("Cannot write reseed history: " + fPTReseed.output);
     }
-    BCLog::OutSummary(Form(" --> PT replica reseeding during adaptive prerun only: slot k copies slot k-1 after >=%u rejected swaps "
-                           "and logL(k-1)-logL(k) > %g*T_k*sqrt(%u).",
-                           fPTReseed.min_swap_attempts, fPTReseed.threshold, GetNFreeParameters()));
+    if (ladder)
+        BCLog::OutSummary(Form(" --> PT replica reseeding during adaptive prerun only: slot k copies slot k-1 after >=%u rejected swaps "
+                               "and logL(k-1)-logL(k) > %g*T_k*sqrt(%u).",
+                               fPTReseed.min_swap_attempts, fPTReseed.threshold, GetNFreeParameters()));
+    if (chains)
+        BCLog::OutSummary(Form(" --> %s reseeding during adaptive prerun only: after %u flagged checks, at most %u per chain, "
+                               "when median logL of the others exceeds its own by > %g*%u.",
+                               GetParallelTempering() ? "Cold-slot (cross-ladder)" : "Chain",
+                               fChainReseed.patience, fChainReseed.max_per_chain, fChainReseed.threshold, GetNFreeParameters()));
+}
+
+void BCEngineMCMC::CopyReplicaState(unsigned source, unsigned target)
+{
+    ChainState& to = fMCMCStates[target];
+    const ChainState& from = fMCMCStates[source];
+    to.parameters = from.parameters;
+    to.observables = from.observables;
+    to.log_likelihood = from.log_likelihood;
+    to.log_prior = from.log_prior;
+    to.log_probability = from.log_probability;
+    ThreadLocalStorage& tls = fMCMCThreadLocalStorage[target];
+    tls.parameters = from.parameters;
+    tls.log_likelihood = from.log_likelihood;
+    tls.log_prior = from.log_prior;
+    tls.log_probability = from.log_probability;
+
+    const unsigned n = GetNChains();
+    if (fMCMCProposeMultivariate && fMultivariateProposalFunctionCovariance.size() == n) {
+        // A tempered Gaussian at T has covariance proportional to T.
+        const double ratio = GetChainTemperature(target) / GetChainTemperature(source);
+        fMultivariateProposalFunctionCovariance[target] = fMultivariateProposalFunctionCovariance[source];
+        fMultivariateProposalFunctionCovariance[target] *= ratio;
+        if (fMultivariateProposalFunctionCholeskyDecomposition.size() == n) {
+            // The stored factor is chol(covariance * scale); keep the target's scale.
+            const double s_from = fMCMCProposalFunctionScaleFactor[source][0];
+            const double s_to = fMCMCProposalFunctionScaleFactor[target][0];
+            if (s_from > 0. && std::isfinite(s_to / s_from)) {
+                fMultivariateProposalFunctionCholeskyDecomposition[target] = fMultivariateProposalFunctionCholeskyDecomposition[source];
+                fMultivariateProposalFunctionCholeskyDecomposition[target] *= std::sqrt(ratio * s_to / s_from);
+            } else {
+                TDecompChol decomposer(fMultivariateProposalFunctionCovariance[target] * s_to);
+                if (decomposer.Decompose())
+                    fMultivariateProposalFunctionCholeskyDecomposition[target].Transpose(decomposer.GetU());
+            }
+        }
+    }
+    // Moments sampled in the abandoned basin must not shape the next covariance update.
+    fMCMCStatistics[target].Reset(false, false);
+    if (target < fMCMCProposalStatistics.size()) fMCMCProposalStatistics[target].Reset(false, false);
+    RecordPTDiagnosticReseed(source, target);
+}
+
+void BCEngineMCMC::WriteReseedEvent(const char* kind, unsigned target, unsigned source, double before,
+                                    double gap, double limit, unsigned long long attempts,
+                                    unsigned long long accepts, unsigned stuck_checks, bool cascade) const
+{
+    if (fPTReseed.output.empty()) return;
+    std::ofstream out(fPTReseed.output.c_str(), std::ios::app);
+    if (!out) throw std::runtime_error("Cannot open reseed history: " + fPTReseed.output);
+    out.imbue(std::locale::classic());
+    const unsigned replica = target < fPT.replica_ids.size() ? fPT.replica_ids[target] : target;
+    out << std::setprecision(17) << kind << ',' << fMCMCCurrentIteration << ',' << target % GetNColdChains() << ','
+        << target << ',' << GetChainTemperature(target) << ',' << source << ',' << GetChainTemperature(source) << ','
+        << replica << ',' << before << ',' << fMCMCStates[target].log_likelihood << ',' << gap << ',' << limit << ','
+        << attempts << ',' << accepts << ',' << stuck_checks << ',' << (cascade ? 1 : 0) << '\n';
+    out.close();
+    if (!out) throw std::runtime_error("Cannot write reseed history: " + fPTReseed.output);
 }
 
 unsigned BCEngineMCMC::ReseedStuckReplicas()
@@ -78,8 +171,6 @@ unsigned BCEngineMCMC::ReseedStuckReplicas()
     }
     const unsigned ladders = GetNColdChains(), ntemps = fPT.temperatures.size();
     const double root_d = std::sqrt(double(std::max(1u, GetNFreeParameters())));
-    const bool joint = fMCMCProposeMultivariate && fMultivariateProposalFunctionCovariance.size() == GetNChains();
-    const bool cholesky = joint && fMultivariateProposalFunctionCholeskyDecomposition.size() == GetNChains();
     unsigned reseeds = 0;
 
     for (unsigned l = 0; l < ladders; ++l) {
@@ -103,64 +194,95 @@ unsigned BCEngineMCMC::ReseedStuckReplicas()
             }
             if (!stuck) { cascade = false; continue; }
 
-            ChainState& target = fMCMCStates[hi];
-            const ChainState& source = fMCMCStates[lo];
-            target.parameters = source.parameters;
-            target.observables = source.observables;
-            target.log_likelihood = source.log_likelihood;
-            target.log_prior = source.log_prior;
-            target.log_probability = source.log_probability;
-            ThreadLocalStorage& tls = fMCMCThreadLocalStorage[hi];
-            tls.parameters = source.parameters;
-            tls.log_likelihood = source.log_likelihood;
-            tls.log_prior = source.log_prior;
-            tls.log_probability = source.log_probability;
-
-            if (joint) {
-                // A tempered Gaussian at T has covariance proportional to T.
-                const double ratio = t_hi / t_lo;
-                fMultivariateProposalFunctionCovariance[hi] = fMultivariateProposalFunctionCovariance[lo];
-                fMultivariateProposalFunctionCovariance[hi] *= ratio;
-                if (cholesky) {
-                    // The stored factor is chol(covariance * scale); keep slot hi's scale.
-                    const double s_lo = fMCMCProposalFunctionScaleFactor[lo][0];
-                    const double s_hi = fMCMCProposalFunctionScaleFactor[hi][0];
-                    if (s_lo > 0. && std::isfinite(s_hi / s_lo)) {
-                        fMultivariateProposalFunctionCholeskyDecomposition[hi] = fMultivariateProposalFunctionCholeskyDecomposition[lo];
-                        fMultivariateProposalFunctionCholeskyDecomposition[hi] *= std::sqrt(ratio * s_hi / s_lo);
-                    } else {
-                        TDecompChol decomposer(fMultivariateProposalFunctionCovariance[hi] * s_hi);
-                        if (decomposer.Decompose())
-                            fMultivariateProposalFunctionCholeskyDecomposition[hi].Transpose(decomposer.GetU());
-                    }
-                }
-            }
-            // Moments sampled in the abandoned basin must not shape the next covariance update.
-            fMCMCStatistics[hi].Reset(false, false);
-            if (hi < fMCMCProposalStatistics.size()) fMCMCProposalStatistics[hi].Reset(false, false);
+            CopyReplicaState(lo, hi);
             // The configuration was not transported here: its replica must revisit cold.
             fPT.journey_stage[fPT.replica_ids[hi]] = 0;
-            RecordPTDiagnosticReseed(lo, hi);
-
             ++reseeds;
             ++fWarmup.status.replica_reseeds;
             fWarmup.status.last_replica_reseed = fMCMCCurrentIteration;
             BCLog::OutSummary(Form(" --> PT reseed at prerun sweep %d: ladder %u, slot %u (T=%g) copied slot %u (T=%g); "
                                    "logL %.8g -> %.8g (gap %.6g > %.6g; swaps %llu accepted of %llu%s).",
-                                   fMCMCCurrentIteration, l, hi, t_hi, lo, t_lo, before, target.log_likelihood,
+                                   fMCMCCurrentIteration, l, hi, t_hi, lo, t_lo, before, fMCMCStates[hi].log_likelihood,
                                    gap, limit, accepts, attempts, cascade ? ", cascade" : ""));
-            if (!fPTReseed.output.empty()) {
-                std::ofstream out(fPTReseed.output.c_str(), std::ios::app);
-                if (!out) throw std::runtime_error("Cannot open PT reseed history: " + fPTReseed.output);
-                out.imbue(std::locale::classic());
-                out << std::setprecision(17) << fMCMCCurrentIteration << ',' << l << ',' << hi << ',' << t_hi << ','
-                    << lo << ',' << t_lo << ',' << fPT.replica_ids[hi] << ',' << before << ',' << target.log_likelihood
-                    << ',' << gap << ',' << limit << ',' << attempts << ',' << accepts << ',' << (cascade ? 1 : 0) << '\n';
-                out.close();
-                if (!out) throw std::runtime_error("Cannot write PT reseed history: " + fPTReseed.output);
-            }
+            WriteReseedEvent("ladder", hi, lo, before, gap, limit, attempts, accepts, 0, cascade);
             cascade = true;
         }
+    }
+    return reseeds;
+}
+
+unsigned BCEngineMCMC::ReseedStuckChains()
+{
+    const unsigned group = GetNColdChains(); // all chains without PT, cold slots with PT
+    if (!fChainReseed.enabled || group < 2) return 0;
+    if (fMCMCPhase != kPreRun || fWarmup.fixed_kernel || fWarmup.status.stage != "adapting")
+        throw std::logic_error("Chain reseeding is allowed only during adaptive prerun");
+    if (fChainReseed.stuck_checks.size() != group)
+        throw std::logic_error("Chain reseeding was not initialized");
+    // Judge persistence on a fixed sweep scale, not on short factorized windows.
+    if (fMCMCCurrentIteration - fChainReseed.last_check < int(std::max(1u, fMCMCNIterationsPreRunCheck)))
+        return 0;
+    fChainReseed.last_check = fMCMCCurrentIteration;
+
+    const unsigned d = std::max(1u, GetNFreeParameters());
+    const double limit = fChainReseed.threshold * d, noise = std::sqrt(double(d));
+    std::vector<double> logL(group), gap(group, -std::numeric_limits<double>::infinity());
+    for (unsigned c = 0; c < group; ++c) logL[c] = fMCMCStates[c].log_likelihood;
+    std::vector<bool> flagged(group, false);
+    for (unsigned c = 0; c < group; ++c) {
+        std::vector<double> others;
+        for (unsigned o = 0; o < group; ++o)
+            if (o != c && std::isfinite(logL[o])) others.push_back(logL[o]);
+        if (!others.empty()) {
+            std::sort(others.begin(), others.end());
+            const size_t m = others.size();
+            const double median = m % 2 ? others[m/2] : .5*(others[m/2-1] + others[m/2]);
+            gap[c] = median - logL[c];
+            flagged[c] = gap[c] > limit; // also true for a nonfinite logL[c]
+        }
+        const double previous = fChainReseed.last_log_likelihood[c];
+        const bool relaxing = std::isfinite(previous) && logL[c] > previous + noise;
+        fChainReseed.stuck_checks[c] = flagged[c] && !relaxing ? fChainReseed.stuck_checks[c] + 1 : 0;
+        fChainReseed.last_log_likelihood[c] = logL[c];
+    }
+    std::vector<unsigned> healthy;
+    for (unsigned c = 0; c < group; ++c) if (!flagged[c]) healthy.push_back(c);
+    if (healthy.empty()) return 0;
+
+    unsigned reseeds = 0;
+    for (unsigned c = 0; c < group; ++c) {
+        if (fChainReseed.stuck_checks[c] < fChainReseed.patience) continue;
+        if (fChainReseed.reseeds[c] >= fChainReseed.max_per_chain) {
+            if (fChainReseed.stuck_checks[c] == fChainReseed.patience)
+                BCLog::OutWarning(Form("Chain %u is stuck again after %u reseed(s); the cap is reached. It may sit in a genuine mode: inspect it.",
+                                       c, fChainReseed.reseeds[c]));
+            continue;
+        }
+        // Rotate sources so that several stuck chains do not all copy the same one.
+        const unsigned source = healthy[(c + fWarmup.status.chain_reseeds) % healthy.size()];
+        const double before = logL[c];
+        const unsigned checks = fChainReseed.stuck_checks[c];
+        CopyReplicaState(source, c);
+        if (GetParallelTempering()) {
+            // A new cold occupant starts a journey; the link to T_1 restarts its counts.
+            fPT.journey_stage[fPT.replica_ids[c]] = 1;
+            fPT.journey_start[fPT.replica_ids[c]] = fMCMCCurrentIteration;
+            if (c < fPTReseed.base_attempts.size()) {
+                fPTReseed.base_attempts[c] = fPT.ladder_attempts[c];
+                fPTReseed.base_accepts[c] = fPT.ladder_accepts[c];
+            }
+        }
+        fChainReseed.stuck_checks[c] = 0;
+        fChainReseed.last_log_likelihood[c] = fMCMCStates[c].log_likelihood;
+        ++fChainReseed.reseeds[c];
+        ++reseeds;
+        ++fWarmup.status.chain_reseeds;
+        fWarmup.status.last_chain_reseed = fMCMCCurrentIteration;
+        BCLog::OutSummary(Form(" --> Chain reseed at prerun sweep %d: %s %u copied %u; logL %.8g -> %.8g "
+                               "(gap to median of others %.6g > %.6g for %u checks).",
+                               fMCMCCurrentIteration, GetParallelTempering() ? "cold slot" : "chain", c, source,
+                               before, fMCMCStates[c].log_likelihood, gap[c], limit, checks));
+        WriteReseedEvent("chain", c, source, before, gap[c], limit, 0, 0, checks, false);
     }
     return reseeds;
 }
