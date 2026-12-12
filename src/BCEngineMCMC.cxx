@@ -208,6 +208,8 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fPT = other.fPT;
     fPTTuning = other.fPTTuning;
     fPTTuning.output.clear();
+    fPTReseed = other.fPTReseed;
+    fPTReseed.output.clear();
     fProposalCache = other.fProposalCache;
     fRValueHistory = other.fRValueHistory;
     fRValueHistoryBase = other.fRValueHistoryBase;
@@ -239,6 +241,8 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fPT = other.fPT;
         fPTTuning = other.fPTTuning;
         fPTTuning.output.clear();
+        fPTReseed = other.fPTReseed;
+        fPTReseed.output.clear();
         fProposalCache = other.fProposalCache;
         fRValueHistory = other.fRValueHistory;
         fRValueHistoryBase = other.fRValueHistoryBase;
@@ -461,6 +465,8 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fPT = other.fPT;
     fPTTuning = other.fPTTuning;
     fPTTuning.output.clear();
+    fPTReseed = other.fPTReseed;
+    fPTReseed.output.clear();
     fProposalCache = other.fProposalCache;
     fMCMCNLag                             = other.fMCMCNLag;
     fMCMCNIterationsPreRunMin             = other.fMCMCNIterationsPreRunMin;
@@ -2439,6 +2445,7 @@ bool BCEngineMCMC::MetropolisPreRun()
     fWarmup.status.stage = "adapting";
     fWarmup.status.stop_reason = "pending";
     InitializePTTemperatureAdaptation();
+    InitializePTReseeding();
     UpdatePreRunStatusOutput();
     if (staged)
         BCLog::OutSummary(Form(" --> Staged policy: exactly %u adaptation sweeps, then %u discarded fixed-proposal sweeps; posterior convergence is assessed separately.", fMCMCNIterationsPreRunMax, fWarmup.settling_sweeps));
@@ -2694,6 +2701,11 @@ bool BCEngineMCMC::MetropolisPreRun()
 
         if (fMCMCCurrentIteration >= (int)fMCMCNIterationsPreRunMax)
             continue;
+
+        // Prerun-only rescue of replicas cut off from the cold end; never after the
+        // last adaptive window, so settling and production always run unmodified.
+        if (ReseedStuckReplicas())
+            UpdatePreRunStatusOutput();
 
         // reset statistics
         const bool clear_moments = fMCMCPreRunCheckClear > 0 && nChecks % fMCMCPreRunCheckClear == 0;

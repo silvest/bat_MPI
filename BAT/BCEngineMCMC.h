@@ -307,6 +307,32 @@ public:
     /** Optional history CSV (also written automatically when PT streaming is enabled).
      * Not copied with an engine. */
     void SetPTTemperatureAdaptationOutput(const std::string& filename);
+    /** Optional prerun-only reseeding of replicas stuck far below their colder neighbour.
+     * At the end of every adaptive prerun check window (this includes every
+     * temperature-adaptation checkpoint) each ladder is walked up from its cold slot.
+     * Slot k (temperature T_k) is reseeded from slot k-1 when
+     *  - at least min_swap_attempts exchanges were attempted between k-1 and k since
+     *    that pair was last examined and none was accepted, and
+     *  - logL(k-1) - logL(k) > threshold * T_k * sqrt(d), d = number of free parameters.
+     * Once a slot of a ladder has been reseeded, the slots above it in the same
+     * check are examined with the likelihood criterion only, because their swap
+     * statistics were measured against a state that no longer exists.
+     * Reseeding copies the parameters, observables and cached log-likelihood/prior of
+     * slot k-1 into slot k, and its joint proposal covariance scaled by T_k/T_{k-1}
+     * (the Cholesky factor by the square root); slot k keeps its own scale factors.
+     * Slot k's sample moments are cleared and its replica must revisit the cold end
+     * before a new round trip is counted. Cold slots are never changed.
+     * Reseeding never happens in the final prerun check, during fixed-kernel
+     * settling, or in production. Since all prerun samples are discarded it does
+     * not affect the detailed balance of the production chain: it only changes the
+     * production starting point and proposal, exactly like any other adaptation.
+     * Disabled by default; configure before MCMC initialization. */
+    void SetPTPreRunReseeding(bool enabled = true, double threshold = 10.,
+                              unsigned min_swap_attempts = 20);
+    bool GetPTPreRunReseeding() const { return fPTReseed.enabled; }
+    /** Optional reseed event CSV; defaults to prefix + "pt_reseeds.csv" with PT diagnostics.
+     * Not copied with an engine. */
+    void SetPTPreRunReseedingOutput(const std::string& filename);
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -361,6 +387,8 @@ public:
         bool posterior_convergence_assessed = false;
         bool temperature_adaptation = false, temperatures_frozen = true;
         unsigned temperature_updates = 0, last_temperature_update = 0;
+        bool replica_reseeding = false;
+        unsigned replica_reseeds = 0, last_replica_reseed = 0;
     };
     /** Select before initialization. Staged tuning lasts exactly
      * GetNIterationsPreRunMax() sweeps, ignoring the legacy minimum and early-stop
@@ -2050,6 +2078,16 @@ protected:
     void WritePTTemperatureUpdate(const std::vector<double>& old, const std::vector<double>& rejections,
                                    double damping, bool initial = false) const;
     void WritePTTemperatureConfiguration() const;
+    struct PTReseeding {
+        bool enabled = false;
+        double threshold = 10.;
+        unsigned min_swap_attempts = 20;
+        std::string output;
+        // Per-ladder exchange counters at the last examination of each pair.
+        std::vector<unsigned long long> base_attempts, base_accepts;
+    } fPTReseed;
+    void InitializePTReseeding();
+    unsigned ReseedStuckReplicas();
     void ExchangeReplicas();
     void UpdateReplicaJourneys();
     /** Phase boundaries keep replica identities (keep_replica_ids=true) so traces
@@ -2085,6 +2123,7 @@ protected:
     void RecordPTDiagnosticLocalMove(unsigned slot, bool multivariate, bool valid, bool finite, bool accepted);
     void RecordPTDiagnosticSwap(unsigned a, unsigned b, bool accepted);
     void RecordPTDiagnosticRoundTrip(unsigned replica, unsigned cold_slot);
+    void RecordPTDiagnosticReseed(unsigned source, unsigned target);
     void ClassifyPTDiagnosticState(const std::vector<double>& parameters, std::vector<unsigned>& labels) const;
     void FlushPTDiagnostics(bool complete);
     void WritePTDiagnosticTrace();

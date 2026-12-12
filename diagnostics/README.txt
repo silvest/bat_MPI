@@ -574,6 +574,61 @@ analytic non-flat-prior Gaussian target, bounded inversion, exact batch budgets,
 frozen production kernels, committed diagnostic boundaries, v2 cache restoration
 and invalid configurations. Existing v1, ordinary-MCMC and staged tests remain.
 
+Optional prerun reseeding of stuck replicas
+-------------------------------------------
+In high-dimensional fits started from one point, hot replicas can relax into a
+poor local basin while colder ones find the posterior bulk. Their local moves
+keep being accepted, but exchanges across the gap never are, so the ladder is
+cut and no round trip happens. Lowering Tmax does not help when the trap exists
+at every temperature above some threshold. Reseeding repairs the ladder during
+the discarded adaptive prerun:
+
+  model.SetPTPreRunReseeding(true, 10., 20);  // threshold c, min swap attempts
+  model.SetPTPreRunReseedingOutput("fit_pt_reseeds.csv");  // optional
+
+At the end of every adaptive prerun check window (this includes every
+temperature-adaptation checkpoint) each ladder is walked up from its cold
+slot. Slot k (temperature T_k) copies slot k-1 when at least min_swap_attempts
+exchanges between them were attempted since the pair was last examined, none
+was accepted, and logL(k-1) - logL(k) > c * T_k * sqrt(d), with d the number of
+free parameters. At equilibrium adjacent slots differ by about
+(T_k - T_{k-1}) * d / 2 in mean logL with spread ~T_k*sqrt(d/2), so c=10 is
+far from healthy ladders for d up to a few hundred; the zero-acceptance gate
+alone already identifies a cut link. After a reseed, the slots above it in the
+same ladder are judged by the likelihood criterion only, since their swap
+counts refer to a vanished state; one check thus repairs a whole trapped tail.
+
+The copy takes the parameters, observables and cached log likelihood/prior of
+slot k-1, and its joint proposal covariance scaled by T_k/T_{k-1} (Cholesky
+factor by the square root). Slot k keeps its own scale factors, RNG and
+efficiency counters; its sample moments are cleared so the next covariance
+update does not mix in the abandoned basin. The replica label of slot k stays,
+but its journey restarts (it must revisit cold before a trip counts). Cold
+slots are never changed. No likelihood evaluation or random draw is used.
+
+Reseeding never happens after the final adaptive window, in fixed-kernel
+settling or in production (ReseedStuckReplicas refuses with logic_error).
+All prerun samples are discarded and the production kernel is a fixed
+Metropolis + exchange kernel that preserves the tempered targets from any
+start, so reseeding affects only the production starting point and proposal,
+like any other adaptation, and not detailed balance.
+
+Disabled by default, so existing runs are unchanged. The warmup status adds
+replica_reseeding, replica_reseeds and last_replica_reseed. Each event is
+logged and written to the history CSV (default <prefix>pt_reseeds.csv with
+streaming diagnostics): sweep, ladder, slot, T, source slot/T, replica,
+logL before/after, gap, limit, swap attempts/accepts and a cascade flag.
+Prerun state traces show the jump; the analyzer reports the count in
+summary.json. If a hot slot is reseeded at every check, the trap is
+entropically favoured at that temperature: inspect the tempered targets
+rather than raising c.
+
+Regression tests PT_reseed_unit, PT_reseed_fixed and PT_reseed_adaptive use a
+two-basin target behind a likelihood wall: without reseeding the hot slots stay
+in the bad basin through production; with it they are reseeded only during
+prerun, the production ladder exchanges across the former gap, and trace IDs
+are continuous across phase boundaries.
+
 
 Gap crossing for disjoint flat priors
 -------------------------------------
