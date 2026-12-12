@@ -180,6 +180,8 @@ void BCEngineMCMC::ResetPreRunStatus()
     fWarmup.status.scale_decay = fWarmup.scale_decay;
     fWarmup.status.temperature_adaptation = fPTTuning.enabled;
     fWarmup.status.temperatures_frozen = !fPTTuning.enabled;
+    fWarmup.status.replica_reseeding = fPTReseed.enabled;
+    fWarmup.status.chain_reseeding = fChainReseed.enabled;
     fWarmup.fixed_kernel = false;
 }
 
@@ -197,7 +199,8 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
     const auto& s = fWarmup.status;
     out << "policy,stage,stop_reason,adaptation_sweeps,settling_sweeps,adaptation_complete,settling_complete,proposal_loaded,"
            "adaptation_efficiency_outliers,adaptation_zero_acceptance,settling_efficiency_outliers,settling_zero_acceptance,"
-           "legacy_rvalue_checked,legacy_rvalue_passed,posterior_convergence_assessed,scale_adaptation,scale_target,scale_gain,scale_decay,scale_max_log_step,factorized_scale_updates,joint_scale_updates,temperature_adaptation,temperature_updates,last_temperature_update,temperatures_frozen\n"
+           "legacy_rvalue_checked,legacy_rvalue_passed,posterior_convergence_assessed,scale_adaptation,scale_target,scale_gain,scale_decay,scale_max_log_step,factorized_scale_updates,joint_scale_updates,temperature_adaptation,temperature_updates,last_temperature_update,temperatures_frozen,"
+           "replica_reseeding,replica_reseeds,last_replica_reseed,chain_reseeding,chain_reseeds,last_chain_reseed\n"
         << (s.policy == kPreRunStaged ? "staged" : "legacy") << ',' << s.stage << ',' << s.stop_reason << ','
         << s.adaptation_sweeps << ',' << s.settling_sweeps << ',' << s.adaptation_complete << ','
         << s.settling_complete << ',' << s.proposal_loaded << ',' << s.adaptation_efficiency_outliers << ','
@@ -206,7 +209,9 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
         << s.posterior_convergence_assessed << ',' << (s.scale_adaptation == kScaleSmooth ? "smooth" : "legacy") << ','
         << s.scale_target << ',' << s.scale_gain << ',' << s.scale_decay << ",0.5,"
         << s.factorized_scale_updates << ',' << s.joint_scale_updates << ',' << s.temperature_adaptation << ','
-        << s.temperature_updates << ',' << s.last_temperature_update << ',' << s.temperatures_frozen << '\n';
+        << s.temperature_updates << ',' << s.last_temperature_update << ',' << s.temperatures_frozen << ','
+        << s.replica_reseeding << ',' << s.replica_reseeds << ',' << s.last_replica_reseed << ','
+        << s.chain_reseeding << ',' << s.chain_reseeds << ',' << s.last_chain_reseed << '\n';
     if (!out) throw std::runtime_error("Cannot format warmup status: " + filename);
     const std::string contents = out.str();
 
@@ -271,7 +276,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     // A separate phase uses fresh efficiency counters and journeys. No adaptation,
     // user iteration callbacks, histograms, ROOT draws or convergence statistics.
     for (auto& statistics : fMCMCStatistics) statistics.Reset(false, true);
-    ResetReplicaExchangeStatistics();
+    ResetReplicaExchangeStatistics(true); // keep identities across the phase boundary
     fMCMCPhase = kPreRun;
     fMCMCCurrentIteration = 0;
     fWarmup.fixed_kernel = true;

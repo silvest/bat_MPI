@@ -27,7 +27,14 @@ Trip durations are full sampler sweeps, including time waiting at cold.
 They are not per-parameter Iteration counts in factorized runs. Missing
 durations are nan. journey_stage is 0 before the first cold visit, 1 after
 cold but before subsequently reaching hottest, and 2 after hottest until
-returning cold. Replica IDs are local to each production run. Without streaming output the full hot
+returning cold. Replica IDs are assigned when MCMC is initialized (ID = slot)
+and then follow configurations through prerun, warmup and production: phase
+boundaries restart counters, durations and journeys, never the labels, so the
+last trace row of one phase and the first of the next show the same IDs and
+log likelihoods. (Earlier versions relabelled IDs = slots at every phase start,
+which made displaced replicas appear to jump between temperatures there.) At
+a phase start the replica in each cold slot begins a journey; all others must
+first visit cold. Without streaming output the full hot
 path is not saved; round trips are accumulated inside the sampler and
 cannot be reconstructed retrospectively from cold samples alone.
 
@@ -566,6 +573,107 @@ Regression tests PT_temperature_factorized and PT_temperature_joint cover an
 analytic non-flat-prior Gaussian target, bounded inversion, exact batch budgets,
 frozen production kernels, committed diagnostic boundaries, v2 cache restoration
 and invalid configurations. Existing v1, ordinary-MCMC and staged tests remain.
+
+Optional prerun reseeding of stuck replicas
+-------------------------------------------
+In high-dimensional fits started from one point, hot replicas can relax into a
+poor local basin while colder ones find the posterior bulk. Their local moves
+keep being accepted, but exchanges across the gap never are, so the ladder is
+cut and no round trip happens. Lowering Tmax does not help when the trap exists
+at every temperature above some threshold. Reseeding repairs the ladder during
+the discarded adaptive prerun:
+
+  model.SetPTPreRunReseeding(true, 10., 20);  // threshold c, min swap attempts
+  model.SetPreRunReseedingOutput("fit_pt_reseeds.csv");  // optional, both modes
+
+At the end of every adaptive prerun check window (this includes every
+temperature-adaptation checkpoint) each ladder is walked up from its cold
+slot. Slot k (temperature T_k) copies slot k-1 when at least min_swap_attempts
+exchanges between them were attempted since the pair was last examined, none
+was accepted, and logL(k-1) - logL(k) > c * T_k * sqrt(d), with d the number of
+free parameters. At equilibrium adjacent slots differ by about
+(T_k - T_{k-1}) * d / 2 in mean logL with spread ~T_k*sqrt(d/2), so c=10 is
+far from healthy ladders for d up to a few hundred; the zero-acceptance gate
+alone already identifies a cut link. After a reseed, the slots above it in the
+same ladder are judged by the likelihood criterion only, since their swap
+counts refer to a vanished state; one check thus repairs a whole trapped tail.
+
+The copy takes the parameters, observables and cached log likelihood/prior of
+slot k-1, and its joint proposal covariance scaled by T_k/T_{k-1} (Cholesky
+factor by the square root). Slot k keeps its own scale factors, RNG and
+efficiency counters; its sample moments are cleared so the next covariance
+update does not mix in the abandoned basin. The replica label of slot k stays,
+but its journey restarts (it must revisit cold before a trip counts). Cold
+slots are never changed. No likelihood evaluation or random draw is used.
+
+Reseeding never happens after the final adaptive window, in fixed-kernel
+settling or in production (ReseedStuckReplicas refuses with logic_error).
+All prerun samples are discarded and the production kernel is a fixed
+Metropolis + exchange kernel that preserves the tempered targets from any
+start, so reseeding affects only the production starting point and proposal,
+like any other adaptation, and not detailed balance.
+
+Disabled by default, so existing runs are unchanged. The warmup status adds
+replica_reseeding, replica_reseeds and last_replica_reseed. Each event is
+logged and written to the history CSV (default <prefix>pt_reseeds.csv with
+streaming diagnostics): kind (ladder or chain), sweep, ladder, slot, T, source
+slot/T, replica, logL before/after, gap, limit, swap attempts/accepts,
+consecutive stuck checks (chain kind) and a cascade flag.
+Prerun state traces show the jump; the analyzer reports the count in
+summary.json. If a hot slot is reseeded at every check, the trap is
+entropically favoured at that temperature: inspect the tempered targets
+rather than raising c.
+
+Regression tests PT_reseed_unit, PT_reseed_fixed and PT_reseed_adaptive use a
+two-basin target behind a likelihood wall: without reseeding the hot slots stay
+in the bad basin through production; with it they are reseeded only during
+prerun, the production ladder exchanges across the former gap, and trace IDs
+are continuous across phase boundaries.
+
+Optional prerun reseeding of whole chains (ordinary MCMC and PT cold slots)
+---------------------------------------------------------------------------
+Ordinary multi-chain runs can leave a whole chain in a poor basin, and in PT a
+whole ladder, cold slot included, can be trapped; the ladder pass above never
+changes cold slots. Chain reseeding compares chains with each other (without PT:
+all chains; with PT: the cold slots of the independent ladders):
+
+  model.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 2000);  // required
+  model.SetPreRunChainReseeding(true, 2., 3, 1);  // threshold, patience, cap
+
+Every NIterationsPreRunCheck sweeps of the adaptive prerun, chain c is flagged when
+  median over the other chains of logL - logL(c) > threshold * d.
+There is no exchange to show that a link is cut, so the gate is stricter than
+the ladder one and scales with d rather than sqrt(d): a lower mode can carry
+comparable posterior mass only if it is wider, and a gap of threshold*d needs
+every width to be larger by exp(threshold) (7.4x for the default 2). A chain is
+reseeded after `patience` consecutive flagged checks in which its logL did not
+rise by more than sqrt(d) per check (a slowly relaxing chain is not trapped),
+at most `cap` times; a chain stuck again after its cap produces a warning, as
+it may sit in a genuine mode. Sources rotate among unflagged chains. Nothing is
+reseeded while more than half of the chains are flagged: a basin holding most
+chains is not called a trap, and a warning asks to inspect the run (with two
+chains the lower one may still copy the other).
+
+The copy is the same as for ladders (state and covariance; scale factors stay).
+After a chain reseed the moments of all cold chains and the saved R-value
+history restart, so later R-values compare equal sample counts. In PT the new cold occupant starts a journey and its link to
+T_1 restarts its swap counts, so the ladder pass repairs the hot slots above it
+at later checks once their exchanges with the new cold state fail.
+
+The staged policy with positive settling is required, and MetropolisPreRun
+rejects anything else: a copied chain starts correlated with its source, so
+legacy R-hat early stopping would be optimistic. For the same reason, each chain
+reseed is reported (chain_reseeding, chain_reseeds, last_chain_reseed in the
+warmup status; kind=chain in the history; an issue line in the analyzer when PT
+streaming is on): weigh between-chain diagnostics accordingly and keep settling
+long enough for copies to decorrelate. Discarded-prerun arguments for detailed
+balance are as above. Disabled by default.
+
+Regression tests: PT_reseed_unit (patience, spacing, cap, relaxation, trapped
+majority with odd and even groups, source rotation, moment and R-value history
+restart, phase and policy guards), PT_reseed_chains (one of four ordinary
+chains trapped) and PT_reseed_cold (a whole PT ladder trapped: its cold slot is
+reseeded across ladders, then its hot slots by the ladder pass).
 
 
 Gap crossing for disjoint flat priors
