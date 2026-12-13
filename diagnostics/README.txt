@@ -606,8 +606,10 @@ update does not mix in the abandoned basin. The replica label of slot k stays,
 but its journey restarts (it must revisit cold before a trip counts). Cold
 slots are never changed. No likelihood evaluation or random draw is used.
 
-Reseeding never happens after the final adaptive window, in fixed-kernel
-settling or in production (ReseedStuckReplicas refuses with logic_error).
+Reseeding never happens on the final adaptive check (budget exhausted, or
+legacy stopping already satisfied), so another discarded adaptive window
+always follows a reseed. Nor does it happen in fixed-kernel settling or in
+production (ReseedStuckReplicas refuses with logic_error).
 All prerun samples are discarded and the production kernel is a fixed
 Metropolis + exchange kernel that preserves the tempered targets from any
 start, so reseeding affects only the production starting point and proposal,

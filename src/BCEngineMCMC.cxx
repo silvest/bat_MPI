@@ -2481,10 +2481,14 @@ bool BCEngineMCMC::MetropolisPreRun()
     //       OR the chains have not converged (if using more than one chain);
     //       OR the minimum number of tuning steps have been made to the multivariate proposal function, if using it.
     //     )
-    while (fMCMCCurrentIteration < (int)fMCMCNIterationsPreRunMax
+    // Shared with the reseeding guard, which must know whether another window follows.
+    auto adaptation_continues = [&]() {
+        return fMCMCCurrentIteration < (int)fMCMCNIterationsPreRunMax
             && (staged || fMCMCCurrentIteration < (int)fMCMCNIterationsPreRunMin
                 || (!allEfficient && inefficientScalesAdjustable)
-                || (GetNColdChains() > 1 && fMCMCNIterationsConvergenceGlobal < 0))) {
+                || (GetNColdChains() > 1 && fMCMCNIterationsConvergenceGlobal < 0));
+    };
+    while (adaptation_continues()) {
 
         // Smooth tuning measures one kernel per window and restarts the gain
         // schedule when switching from coordinate to joint proposals.
@@ -2709,11 +2713,15 @@ bool BCEngineMCMC::MetropolisPreRun()
             continue;
 
         // Prerun-only rescue of replicas cut off from the cold end; never after the
-        // last adaptive window, so settling and production always run unmodified.
+        // last adaptive window (budget exhausted or legacy stopping satisfied), so at
+        // least one discarded adaptive window follows every reseed and settling and
+        // production always run unmodified.
         // Whole chains (or PT cold slots) first, then each ladder from its cold end.
-        const unsigned chains_reseeded = ReseedStuckChains();
-        if (ReseedStuckReplicas() || chains_reseeded)
-            UpdatePreRunStatusOutput();
+        if (adaptation_continues()) {
+            const unsigned chains_reseeded = ReseedStuckChains();
+            if (ReseedStuckReplicas() || chains_reseeded)
+                UpdatePreRunStatusOutput();
+        }
 
         // reset statistics
         const bool clear_moments = fMCMCPreRunCheckClear > 0 && nChecks % fMCMCPreRunCheckClear == 0;

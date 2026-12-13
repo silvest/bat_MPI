@@ -322,8 +322,9 @@ public:
      * (the Cholesky factor by the square root); slot k keeps its own scale factors.
      * Slot k's sample moments are cleared and its replica must revisit the cold end
      * before a new round trip is counted. Cold slots are never changed.
-     * Reseeding never happens in the final prerun check, during fixed-kernel
-     * settling, or in production. Since all prerun samples are discarded it does
+     * Reseeding never happens in the final prerun check (the adaptation budget is
+     * exhausted, or legacy stopping is satisfied), during fixed-kernel settling, or
+     * in production, so at least one discarded adaptive window follows every reseed. Since all prerun samples are discarded it does
      * not affect the detailed balance of the production chain: it only changes the
      * production starting point and proposal, exactly like any other adaptation.
      * Disabled by default; configure before MCMC initialization. */

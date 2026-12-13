@@ -375,6 +375,35 @@ static void runChains(bool pt)
               << (pt ? ", its hot slots repaired by the ladder pass" : "") << "; control stays trapped" << std::endl;
 }
 
+// Legacy stopping may end the prerun at any check: never reseed on the window that ends it,
+// since legacy mode adds no settling to discard the copied states.
+static void runLegacy()
+{
+    auto legacy = [](const std::string& prefix, unsigned min_sweeps) {
+        TwoBasin m; configure(m, false, prefix);
+        m.SetPreRunPolicy(BCEngineMCMC::kPreRunLegacy, 0);
+        m.SetScaleAdaptation(BCEngineMCMC::kScaleSmooth);
+        m.SetMinimumEfficiency(0.); m.SetMaximumEfficiency(1.);
+        m.SetNIterationsPreRunMin(min_sweeps);
+        m.SetRValueParametersCriterion(100.);
+        m.SetNIterationsPreRunFactorized(0);
+        m.SetNIterationsPreRunCheck(100);
+        m.SetPTPreRunReseeding(true, 10., 20);
+        m.MetropolisPreRun();
+        return m.GetPreRunStatus();
+    };
+    const auto final_only = legacy("reseed_legacy_final_", 0);
+    check(final_only.adaptation_sweeps == 100, "legacy prerun did not stop at its first check");
+    check(final_only.replica_reseeds == 0, "replicas reseeded on the window that ended a legacy prerun");
+    const auto later = legacy("reseed_legacy_min_", 300);
+    check(later.adaptation_sweeps == 300, "legacy prerun did not stop once the minimum was reached");
+    check(later.replica_reseeds >= 4, "legacy prerun did not reseed before its last check");
+    check(later.last_replica_reseed > 0 && later.last_replica_reseed < later.adaptation_sweeps,
+          "legacy reseed not followed by another adaptive window");
+    std::cout << "PASS legacy: no reseed on the final legacy check (" << final_only.replica_reseeds << "), "
+              << later.replica_reseeds << " reseeds before it, last at sweep " << later.last_replica_reseed << std::endl;
+}
+
 int main(int argc, char** argv)
 {
     MPI_Init(&argc, &argv);
@@ -394,6 +423,7 @@ int main(int argc, char** argv)
             if (mode == "unit") { unit(); unitChains(); }
             else if (mode == "fixed" || mode == "adaptive") { run(mode == "adaptive"); }
             else if (mode == "chains" || mode == "cold") { runChains(mode == "cold"); }
+            else if (mode == "legacy") { runLegacy(); }
             else throw std::invalid_argument("unknown mode " + mode);
             std::vector<double> stop(size*(D+1), 0.); double recv[D+1];
             for (int i = 1; i < size; ++i) stop[i*(D+1)] = -1.;
