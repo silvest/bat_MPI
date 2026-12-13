@@ -18,6 +18,8 @@ public:
     }
     void step(unsigned sweep) { fMCMCCurrentIteration=sweep; ExchangeReplicas(); }
     void reset() { ResetReplicaExchangeStatistics(); }
+    void phase() { ResetReplicaExchangeStatistics(true); }
+    unsigned stage(unsigned id) const { return fPT.journey_stage.at(id); }
     void reject() { fMCMCStates[0].log_likelihood=100.; fMCMCStates[1].log_likelihood=-1e300; }
     unsigned long long duration(unsigned id) const { return fPT.trip_sweeps.at(id); }
     unsigned long long ladderAttempts(unsigned edge,unsigned ladder) const {
@@ -40,9 +42,18 @@ int main(int argc,char** argv) {
         two.WriteParallelTemperingTransport("transport_test_");
         std::ifstream csv("transport_test_pt_roundtrips.csv"); std::string header;
         std::getline(csv,header); check(header.find("mean_sweeps")!=std::string::npos,"missing transport output");
-        two.reset();
+        check(two.GetReplicaIDs()==std::vector<unsigned>({1,0}),"IDs not exchanged before the phase boundary");
+        two.phase();
         check(two.GetReplicaRoundTrips()==std::vector<unsigned long long>({0,0}),"warm-up trips leaked into main run");
-        check(two.GetReplicaIDs()==std::vector<unsigned>({0,1}),"IDs not reset at production boundary");
+        check(two.GetReplicaIDs()==std::vector<unsigned>({1,0}),"IDs relabelled at a phase boundary");
+        check(two.stage(1)==1 && two.stage(0)==0,"journeys not restarted from the current cold occupant");
+        two.step(10);
+        check(two.GetReplicaRoundTrips()==std::vector<unsigned long long>({0,0}),"trip counted across a phase boundary");
+        two.step(20);
+        check(two.GetReplicaRoundTrips()==std::vector<unsigned long long>({0,1}),"cold occupant at the boundary missed its trip");
+        two.reset();
+        check(two.GetReplicaRoundTrips()==std::vector<unsigned long long>({0,0}),"new run kept old trips");
+        check(two.GetReplicaIDs()==std::vector<unsigned>({0,1}),"IDs not reset for a new run");
         two.reject(); two.step(10);
         check(two.GetReplicaIDs()==std::vector<unsigned>({0,1}),"rejected exchange moved IDs");
         check(two.GetSwapAccepts()[0]==0 && two.GetSwapAttempts()[0]==1,"bad rejection counters");

@@ -204,6 +204,15 @@ void BCEngineMCMC::RecordPTDiagnosticRoundTrip(unsigned replica, unsigned cold_s
     }
 }
 
+void BCEngineMCMC::RecordPTDiagnosticReseed(unsigned source, unsigned target)
+{
+    auto& d = fPTDiagnostics;
+    if (!d.active) return;
+    // A prerun reseed is neither a local move nor a swap: copy the labels without
+    // counting a transition, so occupancy follows the slot's new configuration.
+    d.slots[target].regions = d.slots[source].regions;
+}
+
 void BCEngineMCMC::WritePTDiagnosticTrace()
 {
     const auto& d = fPTDiagnostics;
