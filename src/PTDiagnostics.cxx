@@ -213,6 +213,20 @@ void BCEngineMCMC::RecordPTDiagnosticReseed(unsigned source, unsigned target)
     d.slots[target].regions = d.slots[source].regions;
 }
 
+void BCEngineMCMC::RecordPTDiagnosticJump(unsigned c)
+{
+    auto& d = fPTDiagnostics;
+    if (!d.active) return;
+    // An accepted interval jump is a move within the replica: count it as a local change.
+    auto& s = d.slots[c];
+    ClassifyPTDiagnosticState(fMCMCStates[c].parameters, d.scratch);
+    for (unsigned p = 0; p < d.partitions.size(); ++p) {
+        const unsigned from = s.regions[p], to = d.scratch[p], r = d.partitions[p].labels.size();
+        if (from != to) ++s.local_changes[d.transition_offsets[p] + from*r + to];
+        s.regions[p] = to;
+    }
+}
+
 void BCEngineMCMC::WritePTDiagnosticTrace()
 {
     const auto& d = fPTDiagnostics;

@@ -283,6 +283,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     struct Restore { bool& flag; ~Restore() { flag = false; } } restore{fWarmup.fixed_kernel};
     UpdatePreRunStatusOutput();
     BeginPTDiagnostics("warmup");
+    BeginIntervalJumpPhase("warmup");
     BCLog::OutSummary(Form(" --> Discarding %u settling sweeps with fixed proposals; posterior convergence must be assessed separately.", sweeps));
     while (fMCMCCurrentIteration < static_cast<int>(sweeps)) {
         GetNewPointMetropolis();
@@ -294,6 +295,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     }
     RecordPreRunEfficiencies(true, UseMultivariateProposal());
     EndPTDiagnostics();
+    EndIntervalJumpPhase();
     fWarmup.status.settling_complete = true;
     fWarmup.status.stage = "complete";
     if (fWarmup.status.adaptation_efficiency_outliers || fWarmup.status.settling_efficiency_outliers)
