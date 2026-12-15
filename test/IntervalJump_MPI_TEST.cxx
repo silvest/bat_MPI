@@ -19,7 +19,12 @@
 // Scenarios: config (validation and "off means unchanged"), plain (no jumps: stuck),
 // jump (single jumps), pt (jumps at every temperature, staged warmup, CSV output),
 // block (two parameters coupled so that only a joint flip can change their signs;
-// translate map), three (three equal-width intervals and an interval outside the limits).
+// translate map), three (three equal-width intervals and an interval outside the limits),
+// lag (one symmetric parameter, every jump accepted, thinned with an even lag: both
+// signs must survive). config also covers SetPrecision() between initialized models,
+// the round trip of the maps for widths that differ within the tolerance, and jump
+// probability 1 (rejected); jump and pt check that every jump reaches
+// MCMCCurrentPointInterface().
 #include <BAT/BCModel.h>
 #include <BAT/BCDisjointFlatPrior.h>
 #include <BAT/BCConstantPrior.h>
@@ -59,11 +64,14 @@ public:
     std::vector<double> sum;                     // per parameter, all cold samples
     std::vector<std::vector<double> > region;    // "three": per parameter and interval
     std::vector<double> pair;                    // "block": occupancy of (s0, s1) sectors
+    std::vector<double> lo, hi;                  // per parameter, range of the cold samples
     unsigned long long samples = 0;
+    unsigned long long callbacks = 0;            // MCMCCurrentPointInterface() calls in the main run
 
     explicit SectorModel(const std::string& s) : BCModel("interval_jump_test"), scenario(s), D(6), mu(1.3), sigma(0.05), kappa(0.) {
         if (scenario == "block") { D = 3; mu = 1.1; sigma = 0.15; kappa = 10.; }
         if (scenario == "three") D = 3;
+        if (scenario == "lag") { D = 1; sigma = 0.01; }
         for (unsigned i = 0; i < D; ++i) {
             if (scenario == "three" && i < 2) {
                 AddParameter("c" + std::to_string(i), -3., 3.);
@@ -84,6 +92,7 @@ public:
             const double w[3][2] = {{1., 2.}, {1., 1.}, {4., 1.}}; // {w-, w+}
             return w[i][plus];
         }
+        if (scenario == "lag") return 1.;
         return plus ? ratios[i % 6] : 1.;
     }
     // "three": peaks at the interval centers with weights 1:2:3.
@@ -110,12 +119,16 @@ public:
             sum.assign(D, 0.);
             region.assign(D, std::vector<double>(3, 0.));
             pair.assign(4, 0.);
+            lo.assign(D, INFINITY);
+            hi.assign(D, -INFINITY);
         }
         for (unsigned c = 0; c < n; ++c) {
             const std::vector<double>& x = fMCMCStates[c].parameters;
             for (unsigned i = 0; i < D; ++i) {
                 positive[c][i] += x[i] > 0.;
                 sum[i] += x[i];
+                lo[i] = std::min(lo[i], x[i]);
+                hi[i] = std::max(hi[i], x[i]);
                 if (scenario == "three") {
                     check(x[i] <= GetParameter(i).GetUpperLimit(), "sample outside the limits");
                     region[i][i < 2 ? interval3(x[i]) : (x[i] > 0.)] += 1.;
@@ -124,6 +137,9 @@ public:
             if (scenario == "block") pair[2 * (x[0] > 0.) + (x[1] > 0.)] += 1.;
         }
         ++samples;
+    }
+    void MCMCCurrentPointInterface(const std::vector<double>&, int, bool) override {
+        if (GetPhase() == kMainRun) ++callbacks;
     }
     double positiveFraction(unsigned i) const {
         double p = 0.;
@@ -180,10 +196,13 @@ static void runConfig()
         SectorModel m("plain");
         check(throws([&] { m.SetIntervalJumps(true, 0.); }), "probability 0 was accepted");
         check(throws([&] { m.SetIntervalJumps(true, 1.5); }), "probability > 1 was accepted");
+        // Probability 1 would make the sector alternate deterministically where every
+        // jump is accepted, which an even lag would alias; see the lag scenario.
+        check(throws([&] { m.SetIntervalJumps(true, 1.); }), "probability 1 was accepted");
         check(throws([&] { m.SetIntervalJumps(true, NAN); }), "NaN probability was accepted");
         check(throws([&] { m.SetIntervalJumps(true, 0.1, 0); }), "empty blocks were accepted");
-        m.SetIntervalJumps(true, 1., 3, BCEngineMCMC::kIntervalJumpTranslate);
-        check(m.GetIntervalJumps() && m.GetIntervalJumpProbability() == 1. && m.GetIntervalJumpMaxBlock() == 3
+        m.SetIntervalJumps(true, 0.9, 3, BCEngineMCMC::kIntervalJumpTranslate);
+        check(m.GetIntervalJumps() && m.GetIntervalJumpProbability() == 0.9 && m.GetIntervalJumpMaxBlock() == 3
               && m.GetIntervalJumpMap() == BCEngineMCMC::kIntervalJumpTranslate, "configuration not stored");
     }
     {
@@ -216,6 +235,55 @@ static void runConfig()
         check(m.GetIntervalJumpParameters() == std::vector<unsigned>({0, 1, 2}), "wrong eligible parameters");
     }
     {
+        // Widths that differ just inside the tolerance: both directions map over the
+        // common width, so a jump followed by the reverse jump returns to the start.
+        // (Mapping by each interval's own end would shift interior points by the width
+        // difference: 0.25 -> 2.75 -> 0.2500000005.)
+        const std::pair<double, double> A(0., 1.), B(2., 3.0000000005);
+        for (BCEngineMCMC::IntervalJumpMap map : {BCEngineMCMC::kIntervalJumpMirror, BCEngineMCMC::kIntervalJumpTranslate})
+            for (unsigned s = 0; s <= 1000; ++s) {
+                const double x = s / 1000.;
+                const double y = BCEngineMCMC::IntervalJumpTarget(x, A, B, 1., map);
+                check(std::isfinite(y) && y >= 2. && y <= 3., "jump target outside the common width");
+                const double back = BCEngineMCMC::IntervalJumpTarget(y, B, A, 1., map);
+                check(std::isfinite(back) && std::abs(back - x) <= 1e-15, "a jump and its reverse do not return to the start");
+            }
+        check(std::abs(BCEngineMCMC::IntervalJumpTarget(0.25, A, B, 1., BCEngineMCMC::kIntervalJumpMirror) - 2.75) <= 1e-15
+              && std::abs(BCEngineMCMC::IntervalJumpTarget(2.75, B, A, 1., BCEngineMCMC::kIntervalJumpMirror) - 0.25) <= 1e-15,
+              "wrong mirror image");
+        // Points beyond the common width have no partner and are never moved.
+        check(std::isnan(BCEngineMCMC::IntervalJumpTarget(3.0000000003, B, A, 1., BCEngineMCMC::kIntervalJumpMirror))
+              && std::isnan(BCEngineMCMC::IntervalJumpTarget(3.0000000003, B, A, 1., BCEngineMCMC::kIntervalJumpTranslate)),
+              "a point beyond the common width was moved");
+        SectorModel m("plain");
+        m.GetParameter(0).SetLimits(0., 3.0000000005);
+        m.GetParameter(0).SetPrior(std::make_shared<BCDisjointFlatPrior>(Intervals{A, B}));
+        m.SetIntervalJumps(true); // within the tolerance: accepted
+    }
+    {
+        // SetPrecision() copies the settings, not the source's eligible parameters: a
+        // destination that keeps sampling without a new initialization must never move
+        // its own fixed parameter.
+        SectorModel source("plain"), destination("plain");
+        source.GetParameter(0).Fix(-1.3);
+        destination.GetParameter(1).Fix(-1.3);
+        for (SectorModel* m : {&source, &destination}) {
+            m->SetIntervalJumps(true, 0.9);
+            configure(*m, 2, 11);
+            m->SetNIterationsRun(200);
+            startNegative(*m);
+            m->MarginalizeAll(BCIntegrate::kMargMetropolis);
+        }
+        check(destination.lo[1] == -1.3 && destination.hi[1] == -1.3, "a fixed parameter moved");
+        destination.SetPrecision(source);
+        check(destination.GetIntervalJumpParameters() == std::vector<unsigned>({0, 2, 3, 4, 5}),
+              "SetPrecision kept the eligible parameters of the source");
+        destination.Metropolis(); // continues without MCMC initialization
+        const std::vector<BCEngineMCMC::IntervalJumpCounts> stats = destination.GetIntervalJumpStatistics("production");
+        check(!stats.empty() && stats[0].attempts > 0 && !stats[1].attempts, "no jumps after SetPrecision, or jumps of a fixed parameter");
+        check(destination.lo[1] == -1.3 && destination.hi[1] == -1.3, "SetPrecision let interval jumps move a fixed parameter");
+    }
+    {
         // Off by default, and switching it off again restores the original chain exactly.
         std::vector<double> sums[2];
         for (unsigned run = 0; run < 2; ++run) {
@@ -241,7 +309,7 @@ int main(int argc, char** argv)
     try {
         const std::string scenario = argc > 1 ? argv[1] : "jump";
         check(scenario == "config" || scenario == "plain" || scenario == "jump" || scenario == "pt"
-              || scenario == "block" || scenario == "three", "unknown scenario");
+              || scenario == "block" || scenario == "three" || scenario == "lag", "unknown scenario");
         BCLog::SetLogLevelScreen(BCLog::nothing);
         if (scenario == "config") {
             check(size == 1, "the config scenario runs on one rank");
@@ -288,11 +356,17 @@ int main(int argc, char** argv)
             m.SetIntervalJumps(true, 0.5, 2, BCEngineMCMC::kIntervalJumpTranslate);
         else if (scenario == "three")
             m.SetIntervalJumps(true, 0.3);
+        else if (scenario == "lag") {
+            // Nearly every sweep flips the sign, and every flip is accepted.
+            m.SetIntervalJumps(true, 0.95);
+            m.SetNLag(2);
+        }
         const unsigned run = scenario == "block" ? 20000 : 40000;
+        const unsigned lag = scenario == "lag" ? 2 : 1;
         m.SetNIterationsRun(run);
         startNegative(m);
         m.MarginalizeAll(BCIntegrate::kMargMetropolis);
-        check(m.samples == run, "wrong number of samples");
+        check(m.samples == run / lag, "wrong number of samples");
 
         std::ostringstream report;
         report.precision(4);
@@ -327,6 +401,12 @@ int main(int argc, char** argv)
             check(worstChain < 0.06, "a cold chain has the wrong sector weights");
             check(worstP < 0.03, "sector weights differ from the exact posterior");
             check(worstA < 0.04, "jump acceptance rates differ from the detailed-balance prediction");
+            // One callback per local proposal (joint steps: one per replica and sweep)
+            // and one per attempted jump (single-parameter jumps here).
+            unsigned long long jumps = 0;
+            for (const BCEngineMCMC::IntervalJumpCounts& n : stats) jumps += n.attempts;
+            check(m.callbacks == (unsigned long long)run * m.GetNChains() + jumps,
+                  "MCMCCurrentPointInterface() was not called for every interval jump");
             check(!m.GetIntervalJumpStatistics("prerun").empty(), "no prerun statistics");
             if (scenario == "pt") {
                 check(!m.GetIntervalJumpStatistics("warmup").empty(), "no settling statistics");
@@ -359,6 +439,19 @@ int main(int argc, char** argv)
             std::cout << scenario << ": " << report.str() << std::endl;
             check(worst < 0.03, "coupled sector weights differ from the exact posterior");
             check(n0.block_accepted > 500 && single < 0.01 * n0.block_accepted, "joint flips did not carry the sector changes");
+        } else if (scenario == "lag") {
+            // Thinning with an even lag must keep both signs in equal shares.
+            double worstChain = 0.;
+            for (unsigned c = 0; c < ladders; ++c)
+                worstChain = std::max(worstChain, std::abs(m.positive[c][0] / m.samples - 0.5));
+            const std::vector<BCEngineMCMC::IntervalJumpCounts> stats = m.GetIntervalJumpStatistics("production");
+            const BCEngineMCMC::IntervalJumpCounts& n = stats.at(0);
+            const double rate = double(n.accepted) / n.attempts;
+            report << "P(c>0) " << m.positiveFraction(0) << " (single chain off by up to " << worstChain
+                   << "), jump acceptance " << rate;
+            std::cout << scenario << ": " << report.str() << std::endl;
+            check(rate > 0.999, "symmetric jumps should always be accepted: the toy does not test the lag");
+            check(std::abs(m.positiveFraction(0) - 0.5) < 0.03 && worstChain < 0.06, "thinning kept the wrong sign shares");
         } else if (scenario == "three") {
             double worst = 0.;
             const double total = double(m.samples) * ladders;

@@ -375,7 +375,10 @@ public:
      * in every replica at every temperature.
      *
      * Once per sweep, after the local moves and before replica exchange, each replica
-     * independently attempts a jump with the given probability. A jump picks a block
+     * independently attempts a jump with the given probability, in (0, 1). Probability 1
+     * is rejected: with a symmetric two-sector target and local moves that never change
+     * sector, every jump would be accepted, the sector would alternate deterministically
+     * and an even lag (SetNLag) would keep only one sector. A jump picks a block
      * size m uniformly in {1, ..., min(max_block, n)} (n = eligible parameters), m
      * distinct eligible parameters uniformly, and for each a target interval uniformly
      * among the other intervals of its prior that overlap the parameter limits. Every
@@ -386,7 +389,9 @@ public:
      *
      * Supported layouts: a free parameter is eligible when at least two intervals of
      * its prior overlap its limits, and all of those must have the same width (relative
-     * tolerance 1e-9). Both maps are then bijections with unit Jacobian, and the map
+     * tolerance 1e-9; both maps then use the smallest width w, and a point more than w
+     * from the lower end of its interval is never moved, see IntervalJumpTarget()). Both
+     * maps are then bijections with unit Jacobian, and the map
      * from j back to k inverts the map from k to j, so with the uniform choice of block
      * and targets the proposal is symmetric and plain Metropolis acceptance gives
      * detailed balance. For two intervals the mirror map is an involution (c -> -c
@@ -401,7 +406,8 @@ public:
      * slot (summed over ladders) and parameter, apart from the local-move efficiencies
      * used for scale adaptation; see GetIntervalJumpStatistics() and SetIntervalJumpOutput().
      * In the PT region diagnostics, region changes made by jumps count as local moves.
-     * Configure before MCMC initialization. */
+     * MCMCCurrentPointInterface() is called for every attempted jump, accepted or not,
+     * as for local proposals. Configure before MCMC initialization. */
     void SetIntervalJumps(bool enabled = true, double probability = 0.1, unsigned max_block = 1,
                           IntervalJumpMap map = kIntervalJumpMirror);
     bool GetIntervalJumps() const { return fIntervalJumps.enabled; }
@@ -422,7 +428,16 @@ public:
         unsigned long long attempts = 0, accepted = 0, invalid = 0, nonfinite = 0;
         unsigned long long block_attempts = 0, block_accepted = 0;
     };
-    /** Free parameters eligible for jumps, as found at the last MCMC initialization. */
+    /** Image of x under an interval jump from interval `from` to interval `to`, both
+     * mapped over the common `width` (the smallest width of the parameter's eligible
+     * intervals): to.first + (width - (x - from.first)) for the mirror map, or
+     * to.first + (x - from.first) for the translation. Returns NaN, i.e. the jump is
+     * rejected, when x - from.first lies outside [0, width] or the image outside `to`.
+     * The map from `to` back to `from` inverts it to rounding. */
+    static double IntervalJumpTarget(double x, const std::pair<double, double>& from,
+                                     const std::pair<double, double>& to, double width, IntervalJumpMap map);
+    /** Free parameters eligible for jumps, as found at the last MCMC initialization
+     * (or at SetPrecision()). */
     const std::vector<unsigned>& GetIntervalJumpParameters() const { return fIntervalJumps.parameters; }
     /** Counters of a phase ("prerun", "warmup", "production"), indexed by
      * temperature slot * GetNParameters() + parameter; empty if that phase did not run. */
@@ -1253,7 +1268,9 @@ public:
     { if (other) SetPrecision(*other); }
 
     /**
-     * Copy precision for the MCMC run from other model. */
+     * Copy precision for the MCMC run from other model. Interval-jump settings are
+     * copied, but the eligible parameters are found again from this model's own
+     * parameters (which throws std::invalid_argument for an unsupported layout). */
     void SetPrecision(const BCEngineMCMC& other);
 
     /**

@@ -12,6 +12,10 @@
 // T_{k j} between intervals of equal width:
 //   mirror:    T_{kj}(x) = a_j + (b_k - x),     translate: T_{kj}(x) = a_j + (x - a_k).
 // Both have |Jacobian| 1, and T_{jk} o T_{kj} = identity because the widths are equal.
+// Widths may differ by a relative 1e-9 (rounding in the prior definition): the maps then
+// use the smallest width w in both directions, x -> a_j + (w - (x - a_k)) or
+// a_j + (x - a_k), and reject points more than w from a_k, which have no partner, so the
+// map remains an exact bijection (to rounding) between [a_k, a_k + w] and [a_j, a_j + w].
 // The block size, the block and the targets are drawn uniformly and independently of
 // the position within the intervals, so the reverse move y -> x (same block, targets
 // k_q) has the same probability: q(x, y) = q(y, x). The Metropolis ratio of the
@@ -52,8 +56,13 @@ void BCEngineMCMC::SetIntervalJumps(bool enabled, double probability, unsigned m
     if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
         throw std::logic_error("Configure interval jumps before MCMC initialization");
     if (enabled) {
-        if (!std::isfinite(probability) || probability <= 0. || probability > 1.)
-            throw std::invalid_argument("Interval jumps need a probability per sweep in (0, 1]");
+        // Probability 1 is excluded: where local moves never change sector and every
+        // jump is accepted (a symmetric two-sector target), the sector would alternate
+        // deterministically from sweep to sweep, and an even lag (SetNLag) would then
+        // keep a single sector. Any probability below 1 makes the jump step aperiodic.
+        if (!std::isfinite(probability) || probability <= 0. || probability >= 1.)
+            throw std::invalid_argument("Interval jumps need a probability per sweep in (0, 1); with probability 1 "
+                                        "deterministic sector flips can synchronize with the lag (SetNLag)");
         if (!max_block)
             throw std::invalid_argument("Interval jumps need a maximum block size of at least 1");
         if (map != kIntervalJumpMirror && map != kIntervalJumpTranslate)
@@ -77,6 +86,20 @@ void BCEngineMCMC::SetIntervalJumpOutput(const std::string& filename)
     if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
         throw std::logic_error("Configure interval-jump output before MCMC initialization");
     fIntervalJumps.output = filename;
+}
+
+double BCEngineMCMC::IntervalJumpTarget(double x, const std::pair<double, double>& from,
+        const std::pair<double, double>& to, double width, IntervalJumpMap map)
+{
+    // For x >= from.first the offset is exact to rounding and never negative. Points
+    // beyond the common width (in an interval wider than it, within the tolerance)
+    // have no partner in the narrowest interval: jumps from them are rejected, and no
+    // jump lands there, so the restricted map stays a bijection with unit Jacobian.
+    const double t = x - from.first;
+    if (!(t >= 0. && t <= width))
+        return std::numeric_limits<double>::quiet_NaN();
+    const double y = to.first + (map == kIntervalJumpMirror ? width - t : t);
+    return y >= to.first && y <= to.second ? y : std::numeric_limits<double>::quiet_NaN();
 }
 
 void BCEngineMCMC::FindIntervalJumpParameters(std::vector<unsigned>& parameters,
@@ -262,9 +285,13 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
             const unsigned draw = tls.rng->Integer(n - 1);
             if (k == n) { valid = false; continue; }
             const unsigned j = draw < k ? draw : draw + 1;
-            double y = J.map == kIntervalJumpMirror ? in[j].first + (in[k].second - x[p])
-                                                    : in[j].first + (x[p] - in[k].first);
-            y = std::min(std::max(y, in[j].first), in[j].second); // widths agree to rounding
+            // Map over the common (smallest) width in both directions, so that the map
+            // from j back to k inverts this one to rounding even when the widths differ
+            // within the tolerance.
+            double width = std::numeric_limits<double>::infinity();
+            for (const auto& interval : in) width = std::min(width, interval.second - interval.first);
+            const double y = IntervalJumpTarget(x[p], in[k], in[j], width, J.map);
+            if (!std::isfinite(y)) { valid = false; continue; }
             x[p] = y;
             valid &= GetParameter(p).IsWithinLimits(y);
         }
@@ -275,7 +302,13 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
             if (m > 1) ++n.block_attempts;
             if (!valid) ++n.invalid;
         }
-        if (valid) pending.push_back(c);
+        if (valid)
+            pending.push_back(c);
+        else {
+            // Rejected without evaluation; notify the model as for an invalid local proposal.
+            UpdateChainIndex(c);
+            MCMCCurrentPointInterface(x, c, false);
+        }
     }
     if (pending.empty()) return;
 
@@ -331,6 +364,9 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
                 }
             }
             if (accept) RecordPTDiagnosticJump(c);
+            // Every evaluated jump reaches the model, accepted or not, as local proposals do.
+            UpdateChainIndex(c);
+            MCMCCurrentPointInterface(tls.parameters, c, accept);
         }
     }
 }

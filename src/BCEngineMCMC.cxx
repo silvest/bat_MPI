@@ -480,11 +480,18 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fPTReseed = other.fPTReseed;
     fPTReseed.output.clear();
     fChainReseed = other.fChainReseed;
-    fIntervalJumps = other.fIntervalJumps;
-    fIntervalJumps.output.clear();
-    fIntervalJumps.path.clear();
-    fIntervalJumps.phases.clear();
-    fIntervalJumps.active = false;
+    // Copy only the interval-jump settings. The eligible parameters and their intervals
+    // depend on this engine's own priors, limits and fixed parameters: rebuild them now,
+    // since sampling may continue without a new MCMC initialization. Output, statistics
+    // and the current phase stay this engine's own.
+    fIntervalJumps.enabled = other.fIntervalJumps.enabled;
+    fIntervalJumps.probability = other.fIntervalJumps.probability;
+    fIntervalJumps.max_block = other.fIntervalJumps.max_block;
+    fIntervalJumps.map = other.fIntervalJumps.map;
+    fIntervalJumps.parameters.clear();
+    fIntervalJumps.intervals.clear();
+    if (fIntervalJumps.enabled && GetNParameters())
+        FindIntervalJumpParameters(fIntervalJumps.parameters, fIntervalJumps.intervals);
     fProposalCache = other.fProposalCache;
     fMCMCNLag                             = other.fMCMCNLag;
     fMCMCNIterationsPreRunMin             = other.fMCMCNIterationsPreRunMin;

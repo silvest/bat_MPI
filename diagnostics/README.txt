@@ -728,19 +728,28 @@ proposes the corresponding point of another interval directly:
 
 Once per sweep, after the local moves and before replica exchange, every
 replica (every temperature, every ladder; prerun, settling and production)
-attempts a jump with the given probability. A jump draws a block size m
+attempts a jump with the given probability, in (0, 1). Probability 1 is
+rejected: for a symmetric two-sector target with local moves that never change
+sector, every jump is accepted, the sector alternates deterministically and an
+even lag (SetNLag) keeps a single sector. A jump draws a block size m
 uniformly in 1..min(max_block, n), m distinct eligible parameters uniformly,
 and for each a target interval uniformly among the other intervals of its prior
 that overlap its limits; all of them move at once, and the jump is accepted
 with min(1, exp[(logL'-logL)/T + log prior' - log prior]) at the replica's
 temperature T. Maps from interval k = [a_k,b_k] to j = [a_j,b_j]:
 
-  mirror (default)  x -> a_j + (b_k - x)   c -> -c for [-b,-a] U [a,b]
+  mirror (default)  x -> a_j + (w - (x - a_k))   c -> -c for [-b,-a] U [a,b]
   translate         x -> a_j + (x - a_k)
+
+where w is the common width (BCEngineMCMC::IntervalJumpTarget).
 
 Supported layouts: a free parameter is eligible when two or more intervals of
 its prior overlap its limits, and those must have equal widths (relative
-tolerance 1e-9). Then both maps have unit Jacobian and the map from j back to k
+tolerance 1e-9). Within the tolerance both maps use the smallest width w in
+both directions, and a point more than w above the lower end of its interval
+(only possible in a slightly wider interval) is never moved, so the map stays a
+bijection between [a_k, a_k + w] and [a_j, a_j + w] and its reverse returns to
+the starting point to rounding. Then both maps have unit Jacobian and the map from j back to k
 inverts the one from k to j, so with the uniform choices the proposal is
 symmetric and Metropolis acceptance gives detailed balance (for two intervals
 the mirror map is an involution). Intervals outside the limits are never
@@ -757,7 +766,10 @@ depends on |c| at leading order; translate keeps the position within the
 interval. Jumps of single parameters are accepted only when the other
 coordinates are compatible with the new sign; when signs are correlated, allow
 blocks (max_block > 1). Jump statistics are kept apart from the local-move
-efficiencies that drive scale adaptation.
+efficiencies that drive scale adaptation. MCMCCurrentPointInterface() is called
+for every attempted jump, accepted or not, as for local proposals.
+SetPrecision(other) copies the four settings and finds the eligible parameters
+again from the destination's own priors, limits and fixed parameters.
 
 Statistics: <prefix>pt_interval_jumps.csv by default with PT diagnostics (or
 the file given to SetIntervalJumpOutput), rewritten at every PT diagnostics
@@ -785,6 +797,10 @@ cold chain reaches the exact sector weights and the acceptance rates match the
 detailed-balance prediction at every temperature; block: two parameters whose
 signs are tied so that only joint flips change them (translate map); three:
 three equal-width intervals with weights 1:2:3, plus a sign-gap parameter with
-a third, wider interval outside its limits; config:
-validation, and an engine with the move switched off reproduces the chain
-exactly.
+a third, wider interval outside its limits; lag: one symmetric parameter
+whose jumps are always accepted, thinned with lag 2 at probability 0.95, keeps
+both signs in equal shares; config: validation (including probability 1), the
+round trip of both maps for widths that differ within the tolerance,
+SetPrecision between initialized models with different fixed parameters, and an
+engine with the move switched off reproduces the chain exactly. jump and pt also
+check one MCMCCurrentPointInterface() call per local proposal and per jump.
