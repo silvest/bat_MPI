@@ -51,6 +51,10 @@ class TTree;
 class BCVariable;
 class BCDisjointFlatPrior;
 
+/** Defined when BCEngineMCMC offers interval-jump moves for disjoint flat priors
+ * (SetIntervalJumps). */
+#define BAT_HAS_INTERVAL_JUMPS 1
+
 // ---------------------------------------------------------
 
 class BCEngineMCMC
@@ -361,6 +365,85 @@ public:
      * with PT diagnostics. Not copied with an engine. */
     void SetPreRunReseedingOutput(const std::string& filename);
     void SetPTPreRunReseedingOutput(const std::string& filename) { SetPreRunReseedingOutput(filename); }
+    /** How an interval jump maps a point of interval k = [a_k,b_k] to interval j = [a_j,b_j]. */
+    enum IntervalJumpMap {
+        kIntervalJumpMirror,   ///< x -> a_j + (b_k - x): reverses orientation; c -> -c for +-[a,b]
+        kIntervalJumpTranslate ///< x -> a_j + (x - a_k): keeps orientation
+    };
+    /** Optional interval-jump ("sign-flip") Metropolis move for parameters with a
+     * BCDisjointFlatPrior, in every phase (prerun, warmup/settling, production) and
+     * in every replica at every temperature.
+     *
+     * Once per sweep, after the local moves and before replica exchange, each replica
+     * independently attempts a jump with the given probability, in (0, 1). Probability 1
+     * is rejected: with a symmetric two-sector target and local moves that never change
+     * sector, every jump would be accepted, the sector would alternate deterministically
+     * and an even lag (SetNLag) would keep only one sector. A jump picks a block
+     * size m uniformly in {1, ..., min(max_block, n)} (n = eligible parameters), m
+     * distinct eligible parameters uniformly, and for each a target interval uniformly
+     * among the other intervals of its prior that overlap the parameter limits. Every
+     * parameter of the block is moved at once by the affine map of `map`; the move is
+     * accepted with the Metropolis ratio of the replica's tempered target,
+     *   min(1, exp[(logL' - logL)/T + log prior' - log prior]).
+     * A target outside the parameter limits is rejected without evaluation.
+     *
+     * Supported layouts: a free parameter is eligible when at least two intervals of
+     * its prior overlap its limits, and all of those must have the same width (relative
+     * tolerance 1e-9; both maps then use the smallest width w, and a point more than w
+     * from the lower end of its interval is never moved, see IntervalJumpTarget()). Both
+     * maps are then bijections with unit Jacobian, and the map
+     * from j back to k inverts the map from k to j, so with the uniform choice of block
+     * and targets the proposal is symmetric and plain Metropolis acceptance gives
+     * detailed balance. For two intervals the mirror map is an involution (c -> -c
+     * for +-[a,b]). Unequal widths would need a Jacobian factor and are rejected:
+     * enabling the move throws std::invalid_argument if any eligible-looking parameter
+     * (two or more overlapping intervals) has unequal widths, or if no parameter is
+     * eligible. Parameters are checked here when they already exist, and again at MCMC
+     * initialization. Fixed parameters are never moved.
+     *
+     * The move adds no random numbers, evaluations or output when disabled (default),
+     * so existing runs are unchanged. Acceptance counts are kept per phase, temperature
+     * slot (summed over ladders) and parameter, apart from the local-move efficiencies
+     * used for scale adaptation; see GetIntervalJumpStatistics() and SetIntervalJumpOutput().
+     * In the PT region diagnostics, region changes made by jumps count as local moves.
+     * MCMCCurrentPointInterface() is called for every attempted jump, accepted or not,
+     * as for local proposals. Configure before MCMC initialization. */
+    void SetIntervalJumps(bool enabled = true, double probability = 0.1, unsigned max_block = 1,
+                          IntervalJumpMap map = kIntervalJumpMirror);
+    bool GetIntervalJumps() const { return fIntervalJumps.enabled; }
+    double GetIntervalJumpProbability() const { return fIntervalJumps.probability; }
+    unsigned GetIntervalJumpMaxBlock() const { return fIntervalJumps.max_block; }
+    IntervalJumpMap GetIntervalJumpMap() const { return fIntervalJumps.map; }
+    /** Optional statistics CSV, rewritten at every PT diagnostics checkpoint (every 1000
+     * sweeps without PT diagnostics) and at the end of each phase. Defaults to the PT
+     * diagnostics prefix + "pt_interval_jumps.csv"; otherwise no file is written.
+     * Columns: phase, sweeps, parameter_index, parameter, temperature_index, temperature,
+     * attempts, accepted, acceptance_rate, invalid_proposals, nonfinite_evaluations,
+     * block_attempts, block_accepted. A parameter counts one attempt for every jump that
+     * includes it; block_* count the jumps with more than one parameter; invalid
+     * proposals (target outside the limits) are rejected attempts. Not copied with an engine. */
+    void SetIntervalJumpOutput(const std::string& filename);
+    /** Counters of one parameter at one temperature slot. */
+    struct IntervalJumpCounts {
+        unsigned long long attempts = 0, accepted = 0, invalid = 0, nonfinite = 0;
+        unsigned long long block_attempts = 0, block_accepted = 0;
+    };
+    /** Image of x under an interval jump from interval `from` to interval `to`, both
+     * mapped over the common `width` (the smallest width of the parameter's eligible
+     * intervals): to.first + (width - (x - from.first)) for the mirror map, or
+     * to.first + (x - from.first) for the translation. Returns NaN, i.e. the jump is
+     * rejected, when x - from.first lies outside [0, width] or the image outside `to`.
+     * The map from `to` back to `from` inverts it to rounding. */
+    static double IntervalJumpTarget(double x, const std::pair<double, double>& from,
+                                     const std::pair<double, double>& to, double width, IntervalJumpMap map);
+    /** Free parameters eligible for jumps, as found at the last MCMC initialization
+     * (or at SetPrecision()). */
+    const std::vector<unsigned>& GetIntervalJumpParameters() const { return fIntervalJumps.parameters; }
+    /** Counters of a phase ("prerun", "warmup", "production"), indexed by
+     * temperature slot * GetNParameters() + parameter; empty if that phase did not run. */
+    std::vector<IntervalJumpCounts> GetIntervalJumpStatistics(const std::string& phase) const;
+    /** Write the statistics CSV described at SetIntervalJumpOutput(). */
+    void WriteIntervalJumpStatistics(const std::string& filename) const;
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -1185,7 +1268,9 @@ public:
     { if (other) SetPrecision(*other); }
 
     /**
-     * Copy precision for the MCMC run from other model. */
+     * Copy precision for the MCMC run from other model. Interval-jump settings are
+     * copied, but the eligible parameters are found again from this model's own
+     * parameters (which throws std::invalid_argument for an unsupported layout). */
     void SetPrecision(const BCEngineMCMC& other);
 
     /**
@@ -2124,6 +2209,32 @@ protected:
         std::vector<unsigned> stuck_checks, reseeds;
         std::vector<double> last_log_likelihood;
     } fChainReseed;
+    struct IntervalJumpPhase {
+        std::string name;
+        unsigned long long sweeps = 0;
+        std::vector<IntervalJumpCounts> counts; // [temperature slot * NParameters + parameter]
+    };
+    struct IntervalJumping {
+        bool enabled = false;
+        double probability = 0.1;
+        unsigned max_block = 1;
+        IntervalJumpMap map = kIntervalJumpMirror;
+        std::string output, path; // path: resolved at initialization
+        std::vector<unsigned> parameters; // eligible free parameters
+        // Per eligible parameter: the prior intervals overlapping its limits, sorted.
+        std::vector<std::vector<std::pair<double, double> > > intervals;
+        std::vector<IntervalJumpPhase> phases; // current phase last
+        bool active = false;
+    } fIntervalJumps;
+    /** Eligible parameters and their target intervals; throws for unsupported layouts. */
+    void FindIntervalJumpParameters(std::vector<unsigned>& parameters,
+                                    std::vector<std::vector<std::pair<double, double> > >& intervals) const;
+    void InitializeIntervalJumps();
+    void BeginIntervalJumpPhase(const std::string& phase);
+    void EndIntervalJumpPhase();
+    /** One interval-jump step for every replica (called once per sweep). */
+    void ProposeIntervalJumps();
+    void ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase);
     void InitializePreRunReseeding();
     unsigned ReseedStuckReplicas();
     unsigned ReseedStuckChains();
@@ -2167,6 +2278,8 @@ protected:
     void RecordPTDiagnosticSwap(unsigned a, unsigned b, bool accepted);
     void RecordPTDiagnosticRoundTrip(unsigned replica, unsigned cold_slot);
     void RecordPTDiagnosticReseed(unsigned source, unsigned target);
+    /** Region labels after an accepted interval jump (counted as a local change). */
+    void RecordPTDiagnosticJump(unsigned slot);
     void ClassifyPTDiagnosticState(const std::vector<double>& parameters, std::vector<unsigned>& labels) const;
     void FlushPTDiagnostics(bool complete);
     void WritePTDiagnosticTrace();

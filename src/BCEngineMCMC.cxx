@@ -211,6 +211,11 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fPTReseed = other.fPTReseed;
     fPTReseed.output.clear();
     fChainReseed = other.fChainReseed;
+    fIntervalJumps = other.fIntervalJumps;
+    fIntervalJumps.output.clear();
+    fIntervalJumps.path.clear();
+    fIntervalJumps.phases.clear();
+    fIntervalJumps.active = false;
     fProposalCache = other.fProposalCache;
     fRValueHistory = other.fRValueHistory;
     fRValueHistoryBase = other.fRValueHistoryBase;
@@ -245,6 +250,11 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fPTReseed = other.fPTReseed;
         fPTReseed.output.clear();
         fChainReseed = other.fChainReseed;
+    fIntervalJumps = other.fIntervalJumps;
+    fIntervalJumps.output.clear();
+    fIntervalJumps.path.clear();
+    fIntervalJumps.phases.clear();
+    fIntervalJumps.active = false;
         fProposalCache = other.fProposalCache;
         fRValueHistory = other.fRValueHistory;
         fRValueHistoryBase = other.fRValueHistoryBase;
@@ -470,6 +480,18 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fPTReseed = other.fPTReseed;
     fPTReseed.output.clear();
     fChainReseed = other.fChainReseed;
+    // Copy only the interval-jump settings. The eligible parameters and their intervals
+    // depend on this engine's own priors, limits and fixed parameters: rebuild them now,
+    // since sampling may continue without a new MCMC initialization. Output, statistics
+    // and the current phase stay this engine's own.
+    fIntervalJumps.enabled = other.fIntervalJumps.enabled;
+    fIntervalJumps.probability = other.fIntervalJumps.probability;
+    fIntervalJumps.max_block = other.fIntervalJumps.max_block;
+    fIntervalJumps.map = other.fIntervalJumps.map;
+    fIntervalJumps.parameters.clear();
+    fIntervalJumps.intervals.clear();
+    if (fIntervalJumps.enabled && GetNParameters())
+        FindIntervalJumpParameters(fIntervalJumps.parameters, fIntervalJumps.intervals);
     fProposalCache = other.fProposalCache;
     fMCMCNLag                             = other.fMCMCNLag;
     fMCMCNIterationsPreRunMin             = other.fMCMCNIterationsPreRunMin;
@@ -2254,6 +2276,10 @@ bool BCEngineMCMC::GetNewPointMetropolis()
     }
 
     // increase number of iterations used in each chain for calculating efficiencies
+    // Optional jumps between prior intervals; their statistics are kept apart from
+    // the local-move efficiencies that drive scale adaptation.
+    ProposeIntervalJumps();
+
     for (unsigned c = 0; c < fMCMCNChains; ++c)
         fMCMCStatistics[c].n_samples_efficiency += 1;
 
@@ -2459,6 +2485,7 @@ bool BCEngineMCMC::MetropolisPreRun()
         BCLog::OutSummary(Form(" --> Smooth scale adaptation: target=%g, gain=%g, decay=%g, maximum log-SD step=0.5; stopping policy is %s.",
             fWarmup.scale_target, fWarmup.scale_gain, fWarmup.scale_decay, staged ? "staged" : "legacy"));
     BeginPTDiagnostics("prerun");
+    BeginIntervalJumpPhase("prerun");
 
     unsigned nIterationsPreRunCheck = fMCMCNIterationsPreRunCheck;
 
@@ -2784,6 +2811,7 @@ bool BCEngineMCMC::MetropolisPreRun()
     }
 
     EndPTDiagnostics();
+    EndIntervalJumpPhase();
     fRValueHistoryBase = RValueHistory();
     fWarmup.status.adaptation_complete = true;
     fWarmup.status.stop_reason = staged ? "adaptation_budget_exhausted" :
@@ -2998,6 +3026,7 @@ bool BCEngineMCMC::Metropolis()
     ResetReplicaExchangeStatistics(true); // keep identities across the phase boundary
     fMCMCCurrentIteration = 0;
     BeginPTDiagnostics("production");
+    BeginIntervalJumpPhase("production");
 
     BCLog::OutSummary(Form(" --> Perform MCMC run with %i chains, each with %i iterations.", fMCMCNChains, fMCMCNIterationsRun));
 
@@ -3035,6 +3064,7 @@ bool BCEngineMCMC::Metropolis()
     } // end run
 
     EndPTDiagnostics();
+    EndIntervalJumpPhase();
     BCLog::OutSummary(Form(" --> Markov chains ran for %i iterations.", fMCMCNIterationsRun));
 
     // reset total stats
@@ -3134,6 +3164,7 @@ void BCEngineMCMC::MCMCInitialize()
     ResetReplicaExchangeStatistics();
     ResetPreRunStatus();
     ClearRValueHistory();
+    InitializeIntervalJumps();
     fProposalCache.loaded = false;
     fProposalCache.optimized_ladder = false;
     fProposalCache.prior_factorized_updates = 0;

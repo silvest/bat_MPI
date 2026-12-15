@@ -712,3 +712,95 @@ signs negative and check repeated crossings and exact sign probabilities;
 Disjoint_limits repeats the factorized case with priors reaching far beyond
 the parameter limits and checks that the step scale adapts as for the narrow
 prior. The test also checks the coordinate map far from the origin.
+
+Interval jumps (sign flips) for disjoint flat priors
+----------------------------------------------------
+The gap-free coordinate lets a local move cross a gap only through the joint
+of two intervals, |c| at its lower bound for a sign-gap prior. When the
+likelihood is small there, chains keep their sign sectors: in a 155-parameter
+fit with 76 sign-gap coefficients the cold chains of independent PT ladders
+stayed in different sectors after 100k sweeps. The optional interval-jump move
+proposes the corresponding point of another interval directly:
+
+  model.SetIntervalJumps(true, /*probability=*/0.1, /*max_block=*/1,
+                         BCEngineMCMC::kIntervalJumpMirror);
+  model.SetIntervalJumpOutput("fit_pt_interval_jumps.csv"); // optional
+
+Once per sweep, after the local moves and before replica exchange, every
+replica (every temperature, every ladder; prerun, settling and production)
+attempts a jump with the given probability, in (0, 1). Probability 1 is
+rejected: for a symmetric two-sector target with local moves that never change
+sector, every jump is accepted, the sector alternates deterministically and an
+even lag (SetNLag) keeps a single sector. A jump draws a block size m
+uniformly in 1..min(max_block, n), m distinct eligible parameters uniformly,
+and for each a target interval uniformly among the other intervals of its prior
+that overlap its limits; all of them move at once, and the jump is accepted
+with min(1, exp[(logL'-logL)/T + log prior' - log prior]) at the replica's
+temperature T. Maps from interval k = [a_k,b_k] to j = [a_j,b_j]:
+
+  mirror (default)  x -> a_j + (w - (x - a_k))   c -> -c for [-b,-a] U [a,b]
+  translate         x -> a_j + (x - a_k)
+
+where w is the common width (BCEngineMCMC::IntervalJumpTarget).
+
+Supported layouts: a free parameter is eligible when two or more intervals of
+its prior overlap its limits, and those must have equal widths (relative
+tolerance 1e-9). Within the tolerance both maps use the smallest width w in
+both directions, and a point more than w above the lower end of its interval
+(only possible in a slightly wider interval) is never moved, so the map stays a
+bijection between [a_k, a_k + w] and [a_j, a_j + w] and its reverse returns to
+the starting point to rounding. Then both maps have unit Jacobian and the map from j back to k
+inverts the one from k to j, so with the uniform choices the proposal is
+symmetric and Metropolis acceptance gives detailed balance (for two intervals
+the mirror map is an involution). Intervals outside the limits are never
+targets, whatever their width; a target that leaves the limits inside an
+overlapping interval is rejected without evaluation. Unequal widths would need
+a Jacobian factor: SetIntervalJumps(true, ...) throws std::invalid_argument
+naming the parameter, as it does when no parameter is eligible. The check runs
+when the move is configured (if the parameters exist) and again at MCMC
+initialization. Disabled by default: no random numbers, evaluations or files,
+so runs without it are unchanged.
+
+The mirror map keeps |c|, so it is the natural sign flip when the likelihood
+depends on |c| at leading order; translate keeps the position within the
+interval. Jumps of single parameters are accepted only when the other
+coordinates are compatible with the new sign; when signs are correlated, allow
+blocks (max_block > 1). Jump statistics are kept apart from the local-move
+efficiencies that drive scale adaptation. MCMCCurrentPointInterface() is called
+for every attempted jump, accepted or not, as for local proposals.
+SetPrecision(other) copies the four settings and finds the eligible parameters
+again from the destination's own priors, limits and fixed parameters.
+
+Statistics: <prefix>pt_interval_jumps.csv by default with PT diagnostics (or
+the file given to SetIntervalJumpOutput), rewritten at every PT diagnostics
+checkpoint (every 1000 sweeps otherwise) and at the end of each phase:
+
+  phase,sweeps,parameter_index,parameter,temperature_index,temperature,
+  attempts,accepted,acceptance_rate,invalid_proposals,nonfinite_evaluations,
+  block_attempts,block_accepted
+
+one row per phase, temperature slot (summed over ladders; temperature is the
+slot's current value) and eligible parameter. A parameter counts an attempt for
+every jump that includes it; block_* count jumps of more than one parameter.
+GetIntervalJumpStatistics(phase) returns the same counters. In the PT region
+diagnostics, region changes made by accepted jumps count as local changes.
+
+CMake exports BAT_HAS_INTERVAL_JUMPS; bat-config --features reports
+interval-jumps; BCEngineMCMC.h defines the macro BAT_HAS_INTERVAL_JUMPS.
+IntervalJump_* tests use parameters with prior [-1.5,-0.5] U [0.5,1.5] and a
+likelihood that is a Gaussian in |c| mirrored between the sectors with unequal
+weights, so P(c>0) = w+/(w+ + w-) and, at stationarity, the mirror jump is
+accepted at the rate 2 min(w+,w-)/(w+ + w-) (w -> w^(1/T) at temperature T).
+All chains start with every sign negative. plain: without jumps no chain ever
+leaves that sector; jump and pt (3 temperatures, staged warmup, CSV): every
+cold chain reaches the exact sector weights and the acceptance rates match the
+detailed-balance prediction at every temperature; block: two parameters whose
+signs are tied so that only joint flips change them (translate map); three:
+three equal-width intervals with weights 1:2:3, plus a sign-gap parameter with
+a third, wider interval outside its limits; lag: one symmetric parameter
+whose jumps are always accepted, thinned with lag 2 at probability 0.95, keeps
+both signs in equal shares; config: validation (including probability 1), the
+round trip of both maps for widths that differ within the tolerance,
+SetPrecision between initialized models with different fixed parameters, and an
+engine with the move switched off reproduces the chain exactly. jump and pt also
+check one MCMCCurrentPointInterface() call per local proposal and per jump.
