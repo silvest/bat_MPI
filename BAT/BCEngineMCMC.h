@@ -1724,6 +1724,9 @@ public:
      * the default multiplier 2.38^2 / (free parameters) after a switch; factorized moves
      * after a switch start from widths derived from the priors, and drop the joint
      * covariance and transform, so that switching back starts the joint proposal over.
+     * A proposal started over has no adaptation history: its update counts, including
+     * those of a loaded proposal, are reset. After a completed prerun, steps use the
+     * trained joint proposal, if joint proposals are selected.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
 
@@ -2453,9 +2456,12 @@ protected:
         std::string output;
         PreRunStatus status;
     } fWarmup;
+    // Joint proposals, if selected, except during a prerun's factorized phase. Once the
+    // prerun's adaptation is complete the sweep counter no longer tells: settling and
+    // manual steps after MetropolisPreRun() count from zero again.
     bool UseMultivariateProposal() const {
-        return fMCMCProposeMultivariate && (fMCMCPhase == kMainRun ||
-            fWarmup.fixed_kernel || fMCMCCurrentIteration >= int(fMCMCNIterationsPreRunFactorized));
+        return fMCMCProposeMultivariate && (fMCMCPhase == kMainRun || fWarmup.fixed_kernel ||
+            fWarmup.status.adaptation_complete || fMCMCCurrentIteration >= int(fMCMCNIterationsPreRunFactorized));
     }
     void ResetPreRunStatus();
     struct ScaleUpdateResult { bool all_efficient = true, adjustable = false, changed = false; };
@@ -2482,6 +2488,9 @@ protected:
      * the initial scale factors (SetInitialScaleFactors()) are ignored, for a switch of
      * proposal kind after initialization: they were applied to the other kind. */
     void InitializeProposalScaleFactors(bool joint, bool use_initial = true);
+    /** Forget the adaptation of a proposal being replaced: covariance and smooth-scale
+     * update counts, also those inherited from a loaded proposal. */
+    void ResetProposalAdaptationHistory();
     /** Before a sweep: set up what the proposal kind used now lacks (manual stepping, or
      * a switch of kind after initialization); throws if the chain count changed. */
     void PrepareProposalFunction();

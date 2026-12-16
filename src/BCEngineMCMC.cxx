@@ -2929,6 +2929,12 @@ bool BCEngineMCMC::MetropolisPreRun()
         fWarmup.status.settling_complete = true; // No additional settling requested by legacy policy.
         UpdatePreRunStatusOutput();
     }
+    // A legacy prerun can stop inside the factorized phase of a joint warmup, before the
+    // joint proposal is trained. SaveProposalFunction() sees a completed prerun, whose
+    // steps use the joint kernel, so check here.
+    if (!fProposalCache.output.empty() && fMCMCProposeMultivariate && fMCMCCurrentIteration >= 0 &&
+        fMCMCCurrentIteration < int(fMCMCNIterationsPreRunFactorized))
+        throw std::logic_error("Cannot save multivariate proposal before completing factorized warm-up");
     if (!fProposalCache.output.empty()) SaveProposalFunction(fProposalCache.output);
 
     // reset current iteration
@@ -3347,6 +3353,7 @@ void BCEngineMCMC::PrepareProposalFunction()
                 if (!multipliers)
                     InitializeProposalScaleFactors(true, false);
                 InitializeProposalCovariances();
+                ResetProposalAdaptationHistory();
                 BCLog::OutDetail("BCEngineMCMC::GetNewPointMetropolis: joint proposals start from the prior covariance.");
             }
         }
@@ -3365,8 +3372,21 @@ void BCEngineMCMC::PrepareProposalFunction()
             // drop them, so that a switch back starts the joint proposal over consistently.
             fMultivariateProposalFunctionCovariance.clear();
             fMultivariateProposalFunctionCholeskyDecomposition.clear();
+            ResetProposalAdaptationHistory();
         }
     }
+}
+
+// --------------------------------------------------------
+void BCEngineMCMC::ResetProposalAdaptationHistory()
+{
+    // A saved proposal carries these counts, which set the gain of resumed adaptation;
+    // the loader rejects a factorized proposal with joint updates.
+    fMultivariateCovarianceUpdates = 0;
+    fWarmup.status.factorized_scale_updates = 0;
+    fWarmup.status.joint_scale_updates = 0;
+    fProposalCache.prior_factorized_updates = 0;
+    fProposalCache.prior_joint_updates = 0;
 }
 
 // --------------------------------------------------------

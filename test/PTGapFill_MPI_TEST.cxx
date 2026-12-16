@@ -215,6 +215,40 @@ public:
     double LogLikelihood(const std::vector<double>&) override { return 0.; }
 };
 
+// FlatModel exposing its joint proposal transform.
+class TransformModel : public FlatModel {
+public:
+    std::vector<TMatrixD> transform() const { return fMultivariateProposalFunctionCholeskyDecomposition; }
+};
+
+static bool identical(const std::vector<TMatrixD>& a, const std::vector<TMatrixD>& b)
+{
+    if (a.size() != b.size()) return false;
+    for (unsigned c = 0; c < a.size(); ++c) {
+        if (a[c].GetNrows() != b[c].GetNrows() || a[c].GetNcols() != b[c].GetNcols()) return false;
+        for (int i = 0; i < a[c].GetNrows(); ++i)
+            for (int j = 0; j < a[c].GetNcols(); ++j)
+                if (a[c][i][j] != b[c][i][j]) return false;
+    }
+    return true;
+}
+
+// The adaptation counts of a saved proposal: covariance updates (header), then factorized
+// and joint smooth-scale updates (ADAPTATION line, when written).
+static std::vector<unsigned long long> savedUpdates(const std::string& file)
+{
+    std::ifstream in(file.c_str());
+    std::string magic, word;
+    unsigned version = 0, n = 0, d = 0, chains = 0, multivariate = 0;
+    double dof = 0.;
+    std::vector<unsigned long long> counts(3, 0);
+    check(static_cast<bool>(in >> magic >> version >> n >> d >> chains >> multivariate >> dof >> counts[0]),
+          "unreadable proposal header");
+    while (in >> word)
+        if (word == "ADAPTATION") { in >> counts[1] >> counts[2]; break; }
+    return counts;
+}
+
 // What a refused SetPrecision must leave alone: states, cached densities, ladder, replica
 // identities and settings.
 static std::vector<std::vector<double> > snapshot(const BCEngineMCMC& m)
@@ -447,32 +481,85 @@ static void runConfig()
         }
     }
     {
-        // Joint proposals after Metropolis(), without and with a factorized-first prerun,
-        // switched to factorized and back during manual stepping. The scale factors must
-        // match the proposal in use (default widths, then default multipliers: the old
-        // joint transform is dropped with the multipliers), and every saved proposal must
-        // load into a fresh engine. Saving right after a switch to factorized proposals,
-        // before a step, is refused: the scale factors are still joint multipliers.
+        // Joint proposals after Metropolis(), without and with a factorized-first prerun and
+        // with legacy and smooth scale adaptation, switched to factorized and back during
+        // manual stepping. The scale factors must match the proposal in use (default
+        // widths, then default multipliers: the old joint transform is dropped with the
+        // multipliers), a replaced proposal has no adaptation history in its saved counts,
+        // and every saved proposal must load into a fresh engine and resume adaptation
+        // there. Saving right after a switch to factorized proposals, before a step, is
+        // refused: the scale factors are still joint multipliers.
         const std::string file = "pt_gap_fill_test_config_switch_proposal.txt";
-        const auto loads = [&file](bool joint) {
+        const auto loads = [&file](bool joint, bool smooth, bool resume) {
             FlatModel f;
             f.SetNChains(2);
             f.SetRandomSeed(3);
             f.SetProposeMultivariate(joint);
             f.SetProposalFunctionDof(0.);
-            f.LoadProposalFunction(file, 10);
+            if (smooth) f.SetScaleAdaptation(BCEngineMCMC::kScaleSmooth);
+            f.SetNIterationsPreRunMin(100);
+            f.SetNIterationsPreRunMax(200);
+            f.SetNIterationsPreRunCheck(50);
+            if (resume)
+                f.ResumeProposalFunction(file);
+            else
+                f.LoadProposalFunction(file, 10);
             f.SetNIterationsRun(10);
             try { f.MarginalizeAll(BCIntegrate::kMargMetropolis); }
             catch (const std::exception&) { return false; }
             return f.GetProposalFunctionLoaded();
         };
-        for (const unsigned factorized : {0u, 20u}) {
+        const std::vector<unsigned long long> none(3, 0);
+        for (const bool smooth : {false, true})
+            for (const unsigned factorized : {0u, 20u}) {
+                FlatModel m;
+                m.SetNChains(2);
+                m.SetRandomSeed(1240 + factorized + smooth);
+                m.SetProposeMultivariate(true);
+                m.SetProposalFunctionDof(0.);
+                if (smooth) m.SetScaleAdaptation(BCEngineMCMC::kScaleSmooth);
+                m.SetNIterationsPreRunFactorized(factorized);
+                m.SetNIterationsPreRunMin(100);
+                m.SetNIterationsPreRunMax(200);
+                m.SetNIterationsPreRunCheck(50);
+                m.SetNIterationsRun(50);
+                m.SetInitialPositions(std::vector<std::vector<double> >(2, {0., -1.}));
+                m.MarginalizeAll(BCIntegrate::kMargMetropolis);
+                m.SaveProposalFunction(file);
+                const std::vector<unsigned long long> trained = savedUpdates(file);
+                check(trained[0] > 0 && (!smooth || trained[2] > 0), "the run saved no adaptation history to discard");
+                check(loads(true, smooth, false) && loads(true, smooth, true),
+                      "a joint proposal saved after Metropolis() did not load or resume");
+                m.SetProposeMultivariate(false);
+                check(throws<std::logic_error>([&m, &file] { m.SaveProposalFunction(file); }),
+                      "joint multipliers were saved as factorized widths");
+                m.GetNewPointMetropolis();
+                for (const std::vector<double>& scales : m.GetScaleFactors())
+                    check(scales.size() == 2 && scales[0] == 0. && scales[1] > 0.,
+                          "factorized widths after joint sweeps are not the defaults");
+                m.SaveProposalFunction(file);
+                check(savedUpdates(file) == none, "the factorized proposal kept the joint proposal's adaptation counts");
+                check(loads(false, smooth, false) && loads(false, smooth, true),
+                      "a factorized proposal saved after a switch did not load or resume");
+                m.SetProposeMultivariate(true);
+                m.GetNewPointMetropolis();
+                for (const std::vector<double>& scales : m.GetScaleFactors())
+                    check(scales.size() == 1 && scales[0] == 2.38 * 2.38,
+                          "joint multipliers after a switch back are not the defaults");
+                m.SaveProposalFunction(file);
+                check(savedUpdates(file) == none, "the new joint proposal kept the old one's adaptation counts");
+                check(loads(true, smooth, false) && loads(true, smooth, true),
+                      "a joint proposal saved after switching back did not load or resume");
+            }
+        {
+            // The other way: a factorized run with smooth adaptation, switched to joint
+            // proposals, which start over from the defaults without its factorized counts.
             FlatModel m;
             m.SetNChains(2);
-            m.SetRandomSeed(1240 + factorized);
-            m.SetProposeMultivariate(true);
+            m.SetRandomSeed(1250);
+            m.SetProposeMultivariate(false);
             m.SetProposalFunctionDof(0.);
-            m.SetNIterationsPreRunFactorized(factorized);
+            m.SetScaleAdaptation(BCEngineMCMC::kScaleSmooth);
             m.SetNIterationsPreRunMin(100);
             m.SetNIterationsPreRunMax(200);
             m.SetNIterationsPreRunCheck(50);
@@ -480,24 +567,64 @@ static void runConfig()
             m.SetInitialPositions(std::vector<std::vector<double> >(2, {0., -1.}));
             m.MarginalizeAll(BCIntegrate::kMargMetropolis);
             m.SaveProposalFunction(file);
-            check(loads(true), "a joint proposal saved after Metropolis() did not load");
-            m.SetProposeMultivariate(false);
-            check(throws<std::logic_error>([&m, &file] { m.SaveProposalFunction(file); }),
-                  "joint multipliers were saved as factorized widths");
-            m.GetNewPointMetropolis();
-            for (const std::vector<double>& scales : m.GetScaleFactors())
-                check(scales.size() == 2 && scales[0] == 0. && scales[1] > 0.,
-                      "factorized widths after joint sweeps are not the defaults");
-            m.SaveProposalFunction(file);
-            check(loads(false), "a factorized proposal saved after a switch did not load");
+            check(savedUpdates(file)[1] > 0, "the factorized run saved no adaptation history to discard");
             m.SetProposeMultivariate(true);
             m.GetNewPointMetropolis();
             for (const std::vector<double>& scales : m.GetScaleFactors())
                 check(scales.size() == 1 && scales[0] == 2.38 * 2.38,
-                      "joint multipliers after a switch back are not the defaults");
+                      "joint multipliers after a factorized run are not the defaults");
             m.SaveProposalFunction(file);
-            check(loads(true), "a joint proposal saved after switching back did not load");
+            check(savedUpdates(file) == none, "the new joint proposal kept the factorized proposal's adaptation counts");
+            check(loads(true, true, false) && loads(true, true, true),
+                  "a joint proposal saved after a factorized run did not load or resume");
         }
+        std::remove(file.c_str());
+    }
+    {
+        // After a completed MetropolisPreRun(), whose sweep counter restarts at -1 as if in
+        // the factorized phase, a manual step uses the trained joint proposal: it keeps the
+        // transform and the multipliers, and production then runs. Without and with a
+        // factorized prerun phase, and with parallel tempering and gap filling.
+        for (unsigned variant = 0; variant < 3; ++variant) {
+            TransformModel m;
+            if (variant == 2) {
+                m.SetParallelTempering({1., 3.}, 2, 1);
+                m.SetPTGapFill({0., 1.});
+            } else
+                m.SetNChains(2);
+            m.SetRandomSeed(77 + variant);
+            m.SetProposeMultivariate(true);
+            m.SetProposalFunctionDof(0.);
+            m.SetNIterationsPreRunFactorized(variant ? 20 : 0);
+            m.SetNIterationsPreRunMin(100);
+            m.SetNIterationsPreRunMax(200);
+            m.SetNIterationsPreRunCheck(50);
+            m.SetNIterationsRun(50);
+            m.SetInitialPositions(std::vector<std::vector<double> >(m.GetNChains(), {0., -1.}));
+            m.MetropolisPreRun();
+            const std::vector<std::vector<double> > scales = m.GetScaleFactors();
+            const std::vector<TMatrixD> transform = m.transform();
+            for (unsigned i = 0; i < 3; ++i) m.GetNewPointMetropolis();
+            check(m.GetScaleFactors() == scales && identical(m.transform(), transform),
+                  "a manual step after the prerun replaced the trained joint proposal");
+            check(!throws<std::exception>([&m] { m.Metropolis(); }),
+                  "production failed after manual steps following the prerun");
+        }
+        // A legacy prerun can stop inside the factorized phase of a joint warmup, before
+        // the joint proposal is trained: saving it is still refused.
+        const std::string file = "pt_gap_fill_test_config_untrained_proposal.txt";
+        FlatModel m;
+        m.SetNChains(2);
+        m.SetRandomSeed(80);
+        m.SetProposeMultivariate(true);
+        m.SetNIterationsPreRunFactorized(100);
+        m.SetNIterationsPreRunMin(50);
+        m.SetNIterationsPreRunMax(50);
+        m.SetNIterationsPreRunCheck(25);
+        m.SetProposalFunctionOutput(file);
+        m.SetInitialPositions(std::vector<std::vector<double> >(2, {0., -1.}));
+        check(throws<std::logic_error>([&m] { m.MetropolisPreRun(); }),
+              "a legacy prerun saved a joint proposal before training it");
         std::remove(file.c_str());
     }
     {
