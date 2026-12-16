@@ -105,16 +105,22 @@ void BCEngineMCMC::CopyReplicaState(unsigned source, unsigned target)
 {
     ChainState& to = fMCMCStates[target];
     const ChainState& from = fMCMCStates[source];
+    // Gap filling: the target slot may weigh the gaps differently. Reseeding copies a
+    // colder state into a hotter slot (or between cold slots), whose weight is not
+    // smaller, so the shift is finite.
+    const double shift = GapFillPriorShift(from.parameters, source, target);
+    if (!std::isfinite(shift))
+        throw std::logic_error("Reseeding would move a state with a coordinate inside a gap to a temperature without gap filling");
     to.parameters = from.parameters;
     to.observables = from.observables;
     to.log_likelihood = from.log_likelihood;
-    to.log_prior = from.log_prior;
-    to.log_probability = from.log_probability;
+    to.log_prior = from.log_prior + shift;
+    to.log_probability = from.log_probability + shift;
     ThreadLocalStorage& tls = fMCMCThreadLocalStorage[target];
     tls.parameters = from.parameters;
     tls.log_likelihood = from.log_likelihood;
-    tls.log_prior = from.log_prior;
-    tls.log_probability = from.log_probability;
+    tls.log_prior = to.log_prior;
+    tls.log_probability = to.log_probability;
 
     const unsigned n = GetNChains();
     if (fMCMCProposeMultivariate && fMultivariateProposalFunctionCovariance.size() == n) {

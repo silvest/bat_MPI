@@ -193,6 +193,12 @@ public:
     virtual double LogLikelihood(const std::vector<double>& params) = 0;
 
     /**
+     * Log-likelihood alone, for parallel-tempering gap filling (see
+     * BCEngineMCMC::SetPTGapFill): returns LogLikelihood(). */
+    virtual double LogLikelihoodForGapFill(const std::vector<double>& params)
+    { return LogLikelihood(params); }
+
+    /**
      * Returns the likelihood times prior probability given a set of parameter values
      * @param params A set of parameter values
      * @return The likelihood times prior probability */

@@ -260,6 +260,7 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
     std::vector<unsigned> order(nj);
     std::vector<unsigned> pending;                                // replicas with a valid proposal
     std::vector<std::vector<unsigned> > blocks(fMCMCNChains);     // indices into J.parameters
+    std::vector<double> code(fMCMCNChains, 0.);                  // MPI evaluation code per replica
     for (unsigned c = 0; c < fMCMCNChains; ++c) {
         ThreadLocalStorage& tls = fMCMCThreadLocalStorage[c];
         if (tls.rng->Rndm() >= J.probability)
@@ -295,6 +296,12 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
             x[p] = y;
             valid &= GetParameter(p).IsWithinLimits(y);
         }
+        // Gap filling: other coordinates of a hot replica may lie inside a gap (code
+        // kGapFillEvaluation, likelihood alone). Code 0 (zero prior) is not evaluated
+        // and counts as an invalid proposal. A jumped parameter that lies inside a gap
+        // has no interval to jump from and is already invalid above.
+        if (valid && (code[c] = GapFillEvaluationCode(c, x)) == 0.)
+            valid = false;
         IntervalJumpCounts* counts = &phase.counts[size_t(c / group) * npar];
         for (unsigned i : blocks[c]) {
             IntervalJumpCounts& n = counts[J.parameters[i]];
@@ -321,14 +328,15 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
         std::fill(send.begin(), send.end(), 0.);
         for (unsigned j = 0; j < count; ++j) {
             const std::vector<double>& x = fMCMCThreadLocalStorage[pending[first + j]].parameters;
-            send[size_t(j) * buffsize] = 1.;
+            send[size_t(j) * buffsize] = code[pending[first + j]];
             std::copy(x.begin(), x.end(), send.begin() + size_t(j) * buffsize + 1);
         }
         MPI_Scatter(send.data(), buffsize, MPI_DOUBLE, recv.data(), buffsize, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         double value = -std::numeric_limits<double>::infinity();
-        if (recv[0] == 1.) {
+        if (recv[0] == 1. || recv[0] == kGapFillEvaluation) {
             UpdateChainIndex(pending[first]);
-            value = LogEval(std::vector<double>(recv.begin() + 1, recv.end()));
+            const std::vector<double> pars(recv.begin() + 1, recv.end());
+            value = recv[0] == 1. ? LogEval(pars) : LogLikelihoodForGapFill(pars);
         }
         MPI_Gather(&value, 1, MPI_DOUBLE, values.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
 
@@ -339,16 +347,16 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
             bool finite = false, accept = false;
             if (std::isfinite(values[j])) {
                 UpdateChainIndex(c);
-                const double prior = LogAPrioriProbability(tls.parameters);
-                const double likelihood = values[j] - prior;
+                double prior, likelihood, probability;
+                GapFillSplit(c, tls.parameters, code[c], values[j], prior, likelihood, probability);
                 finite = std::isfinite(prior) && std::isfinite(likelihood);
                 const double delta = GetParallelTempering()
                     ? (likelihood - state.log_likelihood) / GetChainTemperature(c) + prior - state.log_prior
-                    : values[j] - state.log_probability;
+                    : probability - state.log_probability;
                 // Always draw for a finite proposal, as AcceptOrRejectPoint does.
                 if (finite && (delta >= 0. || std::log(tls.rng->Rndm()) < delta)) {
                     state.parameters = tls.parameters;
-                    state.log_probability = values[j];
+                    state.log_probability = probability;
                     state.log_prior = prior;
                     state.log_likelihood = likelihood;
                     accept = true;

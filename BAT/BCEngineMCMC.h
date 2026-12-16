@@ -55,6 +55,10 @@ class BCDisjointFlatPrior;
  * (SetIntervalJumps). */
 #define BAT_HAS_INTERVAL_JUMPS 1
 
+/** Defined when BCEngineMCMC can fill the gaps of disjoint flat priors in hot
+ * parallel-tempering replicas (SetPTGapFill). */
+#define BAT_HAS_PT_GAP_FILL 1
+
 // ---------------------------------------------------------
 
 class BCEngineMCMC
@@ -444,6 +448,80 @@ public:
     std::vector<IntervalJumpCounts> GetIntervalJumpStatistics(const std::string& phase) const;
     /** Write the statistics CSV described at SetIntervalJumpOutput(). */
     void WriteIntervalJumpStatistics(const std::string& filename) const;
+    /** Optional gap filling for parallel tempering: hot replicas may sample inside the
+     * gaps of BCDisjointFlatPrior parameters, so they cross from one interval to another
+     * with ordinary local moves, while the cold replicas keep the true prior.
+     *
+     * `weights` has one entry per temperature, in the order of SetParallelTempering():
+     * at temperature index t, the prior density of each filled parameter inside a gap
+     * between two of its intervals is weights[t] times its density on the intervals.
+     * weights[0] must be 0, so T = 1 samples the true prior; the weights must not
+     * decrease, must lie in [0, 1], and at least one must be positive. The replicas at
+     * index t then sample
+     *   pi_t(x) ~ L(x)^(1/T_t) p(fold(x)) weights[t]^n(x),
+     * where n(x) counts the filled coordinates inside a gap and fold(x) moves each of
+     * them to the nearest edge of an adjacent interval, where the flat density is the
+     * same. This assumes the prior factorizes over the filled parameters, as with one
+     * BCDisjointFlatPrior per parameter and BCModel's default LogAPrioriProbability().
+     * Local moves, interval jumps, replica exchanges and prerun reseeding all use the
+     * replica's own pi_t; where w_t > 0, local moves propose a filled parameter in the
+     * parameter itself rather than in its gap-free coordinate. An exchange between indices a and b gains the prior factor
+     * (w_a/w_b)^(n(x_b) - n(x_a)), so a state with a coordinate inside a gap never
+     * enters an index with weight 0. Every pi_t is a valid target and pi_0 is the
+     * posterior, so the cold chains stay exact; the weights only change how states
+     * travel. Keep them small next to the cold end: a state with n coordinates in gaps
+     * moves down from weight w_hot to w_cold with probability ~ (w_cold/w_hot)^n.
+     *
+     * `parameters` names the filled free parameters; each needs a BCDisjointFlatPrior
+     * with at least two intervals overlapping its limits (unequal widths are allowed).
+     * Empty means every such parameter. Temperature tuning (SetPTTemperatureAdaptation)
+     * moves the temperatures, not the weights: weights stay with the temperature index.
+     *
+     * A point with a filled coordinate inside a gap is evaluated with
+     * LogLikelihoodForGapFill(): MPI workers receive evaluation code
+     * kGapFillEvaluation (6) instead of 1 and must answer with the log-likelihood alone.
+     * Proposals inside a gap at weight 0 are rejected without evaluation, as before.
+     * Statistics per phase and temperature index go to SetPTGapFillOutput(). The log
+     * prior written to the PT diagnostics includes the n(x) log(weight) term. A saved
+     * proposal cache may hold hot positions inside gaps; loaded into a run that does
+     * not fill that gap at that slot, they start from the nearest interval edge.
+     * Empty weights disable the feature (default): no evaluations, random numbers or
+     * files change. Configure before MCMC initialization; the parameters
+     * are checked here when they exist, and again at MCMC initialization. */
+    void SetPTGapFill(const std::vector<double>& weights,
+                      const std::vector<std::string>& parameters = std::vector<std::string>());
+    bool GetPTGapFill() const { return !fGapFill.weights.empty(); }
+    const std::vector<double>& GetPTGapFillWeights() const { return fGapFill.weights; }
+    /** Filled free parameters, as found at the last MCMC initialization (or at
+     * SetPTGapFill() or SetPrecision()). */
+    const std::vector<unsigned>& GetPTGapFillParameters() const { return fGapFill.parameters; }
+    /** MPI evaluation code for a point with a filled coordinate inside a gap: the
+     * worker returns LogLikelihood() alone. Code 1 asks for LogEval(), 0 for nothing. */
+    static constexpr double kGapFillEvaluation = 6.;
+    /** Log-likelihood alone, for points whose prior is replaced by gap filling.
+     * BCModel returns LogLikelihood(); the default throws std::logic_error. */
+    virtual double LogLikelihoodForGapFill(const std::vector<double>& parameters);
+    /** Number of filled coordinates of x strictly inside a gap between two of their
+     * intervals. If `folded` is given, it receives x with each of them moved to the
+     * nearest edge of an adjacent interval. */
+    unsigned CountGapCoordinates(const std::vector<double>& x, std::vector<double>* folded = nullptr) const;
+    /** Optional statistics CSV, rewritten at every PT diagnostics checkpoint (every 1000
+     * sweeps without PT diagnostics) and at the end of each phase. Defaults to the PT
+     * diagnostics prefix + "pt_gap_fill.csv"; otherwise no file is written. Columns:
+     * phase, sweeps, temperature_index, temperature, weight, replica_sweeps,
+     * sweeps_in_gap, fraction_in_gap, mean_gap_coordinates, counted after the exchanges
+     * of every sweep and summed over ladders. Not copied with an engine. */
+    void SetPTGapFillOutput(const std::string& filename);
+    struct GapFillCounts {
+        unsigned long long replica_sweeps = 0; ///< replicas x sweeps at this index
+        unsigned long long sweeps_in_gap = 0;  ///< of which with a filled coordinate inside a gap
+        unsigned long long gap_coordinates = 0;///< sum of n(x) over them
+    };
+    /** Counters of a phase ("prerun", "warmup", "production") per temperature index;
+     * empty if that phase did not run. */
+    std::vector<GapFillCounts> GetPTGapFillStatistics(const std::string& phase) const;
+    /** Write the statistics CSV described at SetPTGapFillOutput(). */
+    void WritePTGapFillStatistics(const std::string& filename) const;
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -1607,6 +1685,12 @@ public:
     const BCDisjointFlatPrior* GetContiguousProposalPrior(unsigned parameter) const;
 
     /**
+     * As GetContiguousProposalPrior(), for the proposals of one chain: NULL for a
+     * parameter whose gaps that chain fills (SetPTGapFill), which it proposes in the
+     * parameter itself. */
+    const BCDisjointFlatPrior* GetChainContiguousProposalPrior(unsigned chain, unsigned parameter) const;
+
+    /**
      * Whether any free parameter is proposed in a contiguous coordinate. */
     bool HasContiguousProposals() const;
 
@@ -2235,6 +2319,45 @@ protected:
     /** One interval-jump step for every replica (called once per sweep). */
     void ProposeIntervalJumps();
     void ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase);
+    struct GapFillPhase {
+        std::string name;
+        unsigned long long sweeps = 0;
+        std::vector<GapFillCounts> counts; // per temperature index
+    };
+    struct GapFilling {
+        std::vector<double> weights;      // per temperature index; empty: disabled
+        std::vector<std::string> names;   // requested parameters; empty: every eligible one
+        std::vector<unsigned> parameters; // filled free parameters
+        // Per filled parameter: the prior intervals overlapping its limits, sorted.
+        std::vector<std::vector<std::pair<double, double> > > intervals;
+        std::string output, path; // path: resolved at initialization
+        std::vector<GapFillPhase> phases; // current phase last
+        bool active = false;
+    } fGapFill;
+    /** Filled parameters and their intervals; throws for unknown or unsupported names. */
+    void FindGapFillParameters(std::vector<unsigned>& parameters,
+                               std::vector<std::vector<std::pair<double, double> > >& intervals) const;
+    void InitializeGapFill();
+    void BeginGapFillPhase(const std::string& phase);
+    void EndGapFillPhase();
+    /** Count the replicas with coordinates inside gaps (called once per sweep). */
+    void RecordGapFillSweep();
+    /** log(weight) of the chain's temperature index; -inf for weight 0. */
+    double GapFillLogWeight(unsigned chain) const;
+    /** MPI evaluation code of point x for chain: 1 (LogEval), kGapFillEvaluation
+     * (likelihood alone) or 0 (no evaluation, rejected: inside a gap at weight 0, or
+     * zero prior for another reason). */
+    double GapFillEvaluationCode(unsigned chain, const std::vector<double>& x);
+    /** Prior, likelihood and posterior of x for chain from the value returned for `code`. */
+    void GapFillSplit(unsigned chain, const std::vector<double>& x, double code, double value,
+                      double& prior, double& likelihood, double& probability);
+    /** Change of the log prior of state x moved from chain `from` to chain `to`. */
+    double GapFillPriorShift(const std::vector<double>& x, unsigned from, unsigned to) const;
+    /** Evaluate the chain's thread-local point at MCMC initialization. */
+    void EvaluateInitialPoint(unsigned chain);
+    /** Loaded starting positions: move coordinates inside a gap that this run does
+     * not fill at that slot to the nearest edge of an adjacent interval. */
+    void FoldLoadedGapPositions(std::vector<std::vector<double> >& positions) const;
     void InitializePreRunReseeding();
     unsigned ReseedStuckReplicas();
     unsigned ReseedStuckChains();
