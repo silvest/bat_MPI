@@ -804,3 +804,92 @@ round trip of both maps for widths that differ within the tolerance,
 SetPrecision between initialized models with different fixed parameters, and an
 engine with the move switched off reproduces the chain exactly. jump and pt also
 check one MCMCCurrentPointInterface() call per local proposal and per jump.
+
+Gap filling in hot replicas (parallel tempering)
+------------------------------------------------
+
+  model.SetParallelTempering({1., 3., 10., 30.}, ladders, 1);
+  model.SetPTGapFill({0., 0.05, 0.3, 1.});          // every eligible parameter
+  model.SetPTGapFill({0., 0.05, 0.3, 1.}, {"c1"});  // or only these
+  model.SetPTGapFillOutput("fit_pt_gap_fill.csv");  // optional
+
+Tempering flattens only the likelihood: the gaps of a BCDisjointFlatPrior keep
+zero density at every temperature. When a sign flip is costly for the
+likelihood unless other parameters change with it (say, a coefficient whose
+vanishing decouples them), the route between sectors runs through the gap,
+which no replica can enter. Gap filling opens it in the hot replicas only. At
+temperature index t the replicas sample
+
+  pi_t(x) ~ L(x)^(1/T_t) p(fold(x)) w_t^n(x),
+
+where n(x) counts the filled coordinates strictly inside a gap between two
+intervals overlapping the limits, and fold(x) moves each of them to the nearest
+edge of an adjacent interval (ties to the lower one). A filled parameter is
+therefore flat across a gap with w_t times its density on the intervals. The
+weights (one per temperature, in [0,1], non-decreasing, w_0 = 0, at least one
+positive) are checked when configured; the filled parameters (free, prior
+BCDisjointFlatPrior with at least two intervals overlapping the limits, unequal
+widths allowed) when configured if they exist and again at MCMC
+initialization, together with PT and the number of weights. The prior must
+factorize over the filled parameters, as with BCModel's LogAPrioriProbability().
+
+Moves. Hot replicas propose a filled parameter in the parameter itself, cold
+ones (and any slot with w = 0) in the gap-free coordinate as before; proposal
+covariances, scale initialization and the proposal-coordinate statistics follow
+each slot's choice. A point with a filled coordinate inside a gap is sent to
+the MPI workers with evaluation code BCEngineMCMC::kGapFillEvaluation (6), not 1,
+and the worker must answer LogLikelihood() alone (BCModel's
+LogLikelihoodForGapFill() does so on rank 0); rank 0 adds log p(fold(x)) +
+n log w_t. A point inside a gap at w = 0, or whose folded prior is zero, is
+rejected without evaluation (it counts as a valid proposal with a non-finite
+posterior, as before). Interval jumps evaluate in the same way; a jump of a
+filled parameter that lies inside a gap has no interval to start from and
+counts as an invalid proposal in the jump statistics. An exchange of
+x_a and x_b between indices a and b gains n(x_b)(log w_a - log w_b) +
+n(x_a)(log w_b - log w_a) in the log acceptance ratio, and the cached log prior
+of each state is shifted by its own term after the exchange; a state inside a
+gap never enters an index with w = 0. Prerun reseeding copies colder states into
+hotter slots (or between cold slots) and shifts the copied log prior the same
+way. Every pi_t is a valid target and pi_0 is the posterior, so the cold chains
+are exact; the weights set how states travel. A state with n coordinates inside
+gaps moves from weight w_hi to w_lo with probability ~ (w_lo/w_hi)^n: with many
+filled parameters at w = 1, about a third of each sits in its gap and exchanges
+stall, so fill only the parameters that need it, or use small weights.
+
+Temperature adaptation moves temperatures, not weights: w_t stays with index t.
+The PT diagnostics report each state's log prior including n log w_t. Proposal
+caches may hold hot positions inside gaps; when such a cache is loaded into a
+run that does not fill that gap at that slot (gap filling off, another list, or
+w = 0), the coordinate starts from the nearest interval edge instead (logged),
+since saved positions are only initial guesses. Disabled by default (empty
+weights): no evaluations, random numbers or files change. SetPrecision(other)
+copies the weights and names and finds the filled parameters again in the
+destination.
+
+Statistics: <prefix>pt_gap_fill.csv by default with PT diagnostics (or the file
+given to SetPTGapFillOutput), rewritten at every PT diagnostics checkpoint
+(every 1000 sweeps otherwise) and at the end of each phase:
+
+  phase,sweeps,temperature_index,temperature,weight,replica_sweeps,
+  sweeps_in_gap,fraction_in_gap,mean_gap_coordinates
+
+one row per phase and temperature index, counted after the exchanges of every
+sweep and summed over ladders. GetPTGapFillStatistics(phase) returns the same
+counters. The log summarizes the fraction per index at the end of each phase.
+
+CMake exports BAT_HAS_PT_GAP_FILL; bat-config --features reports pt-gap-fill;
+BCEngineMCMC.h defines the macro BAT_HAS_PT_GAP_FILL.
+PTGapFill_* tests use x with prior [-1.5,-0.5] U [0.5,1.5], y flat, and
+log L = -(y - clamp(4x,-2,2))^2/(2 0.05^2) + [x>0] log 3: the sectors meet
+only through the gap along y = 4x. At index t, P(x>0) = a/(1+a) with a = 3^(1/T)
+and P(x in the gap) = (w/2)/(1 + w/2) exactly. All chains start at x < 0.
+plain: without gap filling no replica crosses, even at T = 30; fill (factorized)
+and fillmv (joint proposals, staged warmup, temperature adaptation, reseeding):
+the cold chains reach the other sector without entering the gap, every index
+matches the exact gap occupancy (ignoring the weight factor in exchanges puts
+T = 3 at 0.26 instead of 0.024), fillmv also the exact sector weights at every
+index, and every production sweep checks the cached prior, likelihood and the
+engine's counters; an unfilled parameter with the same prior never enters its
+gap. config: validation, folding, SetPrecision, and switching the feature off
+reproduces the chains exactly. cache: a saved proposal with a hot replica inside
+the gap loads with and without gap filling.

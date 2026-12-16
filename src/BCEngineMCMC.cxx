@@ -95,6 +95,7 @@ BCEngineMCMC::BCEngineMCMC(const std::string& name)
       fRescaleHistogramRangesAfterPreRun(false),
       fHistogramRescalePadding(0.1)
 {
+    fMCMCCurrentIteration = -1; // no sweep yet, as after ResetResults()
     SetName(name);
     SetPrecision(BCEngineMCMC::kMedium);
     SetRandomSeed(0);
@@ -134,6 +135,7 @@ BCEngineMCMC::BCEngineMCMC(const std::string& filename, const std::string& name,
       fRescaleHistogramRangesAfterPreRun(false),
       fHistogramRescalePadding(0.1)
 {
+    fMCMCCurrentIteration = -1; // no sweep yet, as after ResetResults()
     SetName(name);
     SetPrecision(BCEngineMCMC::kMedium);
     SetRandomSeed(0);
@@ -169,6 +171,7 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
       fMCMCScaleFactorLowerLimit(other.fMCMCScaleFactorLowerLimit),
       fMCMCScaleFactorUpperLimit(other.fMCMCScaleFactorUpperLimit),
       fMCMCProposalFunctionScaleFactor(other.fMCMCProposalFunctionScaleFactor),
+      fMCMCProposalScaleFactorsJoint(other.fMCMCProposalScaleFactorsJoint),
       fMCMCInitialScaleFactors(other.fMCMCInitialScaleFactors),
       fMultivariateProposalFunctionCovariance(other.fMultivariateProposalFunctionCovariance),
       fMultivariateProposalFunctionCholeskyDecomposition(other.fMultivariateProposalFunctionCholeskyDecomposition),
@@ -216,7 +219,13 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fIntervalJumps.path.clear();
     fIntervalJumps.phases.clear();
     fIntervalJumps.active = false;
+    fGapFill = other.fGapFill;
+    fGapFill.output.clear();
+    fGapFill.path.clear();
+    fGapFill.phases.clear();
+    fGapFill.active = false;
     fProposalCache = other.fProposalCache;
+    fProposalScaleUpdates = other.fProposalScaleUpdates;
     fRValueHistory = other.fRValueHistory;
     fRValueHistoryBase = other.fRValueHistoryBase;
     fWarmup = other.fWarmup;
@@ -255,7 +264,13 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
     fIntervalJumps.path.clear();
     fIntervalJumps.phases.clear();
     fIntervalJumps.active = false;
+    fGapFill = other.fGapFill;
+    fGapFill.output.clear();
+    fGapFill.path.clear();
+    fGapFill.phases.clear();
+    fGapFill.active = false;
         fProposalCache = other.fProposalCache;
+        fProposalScaleUpdates = other.fProposalScaleUpdates;
         fRValueHistory = other.fRValueHistory;
         fRValueHistoryBase = other.fRValueHistoryBase;
         fWarmup = other.fWarmup;
@@ -282,6 +297,7 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fMCMCScaleFactorLowerLimit = other.fMCMCScaleFactorLowerLimit;
         fMCMCScaleFactorUpperLimit = other.fMCMCScaleFactorUpperLimit;
         fMCMCProposalFunctionScaleFactor = other.fMCMCProposalFunctionScaleFactor;
+        fMCMCProposalScaleFactorsJoint = other.fMCMCProposalScaleFactorsJoint;
         fMCMCInitialScaleFactors = other.fMCMCInitialScaleFactors;
         fMultivariateProposalFunctionCovariance = other.fMultivariateProposalFunctionCovariance;
         fMultivariateProposalFunctionCholeskyDecomposition = other.fMultivariateProposalFunctionCholeskyDecomposition;
@@ -473,8 +489,43 @@ void BCEngineMCMC::SetPrecision(BCEngineMCMC::Precision precision)
 // ---------------------------------------------------------
 void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
 {
+    // Gap filling: find the parameters that the copied names fill in this engine before
+    // changing anything, so that an invalid name leaves the engine as it was. Once MCMC
+    // initialization has filled the states (Metropolis(), or MCMCInitialize() followed by
+    // manual GetNewPointMetropolis() calls, which leave the phase unset), sampling
+    // continues from them and their cached log priors, which belong to the current
+    // gap-filling targets: a state inside a gap that the new settings do not fill could
+    // even swap into a cold chain. ResetResults() clears the states.
+    std::vector<unsigned> gap_parameters;
+    std::vector<std::vector<std::pair<double, double> > > gap_intervals;
+    if (!other.fGapFill.weights.empty() && GetNParameters())
+        FindGapFillParameters(other.fGapFill.names, gap_parameters, gap_intervals);
+    if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty()) {
+        if (other.fGapFill.weights != fGapFill.weights || gap_parameters != fGapFill.parameters ||
+            gap_intervals != fGapFill.intervals)
+            throw std::logic_error("SetPrecision: cannot change the gap-filling settings of an engine that has "
+                                   "started sampling; copy them before MCMC initialization");
+        // The weights belong to temperature indices and the cached log priors to replica
+        // slots: the copied ladder must keep every slot at its temperature index (same
+        // number of temperatures and of replicas), else a hot state inside a gap could
+        // land in a cold slot. The temperatures themselves may change, as tuning does.
+        // The weight count of `other` is otherwise checked only at its own initialization.
+        if (!fGapFill.weights.empty() && (other.fMCMCNChains != fMCMCNChains ||
+                                          other.fPT.temperatures.size() != fPT.temperatures.size()))
+            throw std::logic_error("SetPrecision: cannot change the number of temperatures or replicas of an "
+                                   "engine that samples with gap filling; copy them before MCMC initialization");
+    }
+    // Parallel tempering: copy the ladder settings. The replica identities, exchange
+    // counters and journeys describe this engine's own replicas: keep them while its
+    // states exist and the layout is unchanged (the other engine's may even be sized for
+    // another ladder, as SetNChains() does not resize them), else size them afresh.
+    const bool keep_exchanges = (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty()) &&
+        other.fMCMCNChains == fMCMCNChains && other.fPT.temperatures.size() == fPT.temperatures.size();
     SetNChains(other.fMCMCNChains);
-    fPT = other.fPT;
+    fPT.temperatures = other.fPT.temperatures;
+    fPT.swap_interval = other.fPT.swap_interval;
+    if (!keep_exchanges)
+        ResetReplicaExchangeStatistics();
     fPTTuning = other.fPTTuning;
     fPTTuning.output.clear();
     fPTReseed = other.fPTReseed;
@@ -492,6 +543,12 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fIntervalJumps.intervals.clear();
     if (fIntervalJumps.enabled && GetNParameters())
         FindIntervalJumpParameters(fIntervalJumps.parameters, fIntervalJumps.intervals);
+    // Gap filling: likewise copy the weights and requested names, with the filled
+    // parameters found above from this engine's own priors and limits.
+    fGapFill.weights = other.fGapFill.weights;
+    fGapFill.names = other.fGapFill.names;
+    fGapFill.parameters.swap(gap_parameters);
+    fGapFill.intervals.swap(gap_intervals);
     fProposalCache = other.fProposalCache;
     fMCMCNLag                             = other.fMCMCNLag;
     fMCMCNIterationsPreRunMin             = other.fMCMCNIterationsPreRunMin;
@@ -1134,6 +1191,7 @@ void BCEngineMCMC::LoadMCMCParameters(TTree& partree)
                 throw std::runtime_error("BCEngineMCMC::LoadMCMCParameters: unset scale or efficiency.");
 
     fMCMCProposalFunctionScaleFactor = scales;
+    fMCMCProposalScaleFactorsJoint = false; // one entry per parameter
 
     // if multivariate proposal, then all parameters have same efficiency in each chain
     // (even fixed ones)
@@ -1648,7 +1706,7 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned chain, std::vector<double
     bool within = true;
     for (unsigned i = 0; i < GetNParameters() && I < y.GetNrows(); ++i)
         if (!GetParameter(i).Fixed()) {
-            if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(i)) {
+            if (const BCDisjointFlatPrior* prior = GetChainContiguousProposalPrior(chain, i)) {
                 // Step in the gap-free coordinate, so the move can cross a gap.
                 const double u = prior->ToContiguous(x[i]) + y[I] * scale;
                 const std::pair<double, double> range = GetContiguousProposalRange(i);
@@ -1679,7 +1737,7 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned ichain, unsigned ipar, st
     // parameter. this point might not be in the correct volume.
     double proposal = ProposalFunction(ichain, ipar);
 
-    if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(ipar)) {
+    if (const BCDisjointFlatPrior* prior = GetChainContiguousProposalPrior(ichain, ipar)) {
         // Step in the gap-free coordinate, in units of the allowed width within the limits.
         const std::pair<double, double> range = GetContiguousProposalRange(ipar);
         const double u = prior->ToContiguous(x[ipar]) + proposal * (range.second - range.first);
@@ -1703,6 +1761,17 @@ const BCDisjointFlatPrior* BCEngineMCMC::GetContiguousProposalPrior(unsigned par
     // The gap-free coordinate translates each interval: unit Jacobian, so a
     // symmetric step in it is a symmetric proposal on the union.
     return dynamic_cast<const BCDisjointFlatPrior*>(p.GetPrior().get());
+}
+
+// --------------------------------------------------------
+const BCDisjointFlatPrior* BCEngineMCMC::GetChainContiguousProposalPrior(unsigned chain, unsigned parameter) const
+{
+    // Gap filling: where the gaps of a filled parameter have positive weight, its
+    // proposals step in the parameter itself, so they can land inside a gap.
+    if (!fGapFill.weights.empty() && fGapFill.weights.at(chain / GetNColdChains()) > 0. &&
+        std::binary_search(fGapFill.parameters.begin(), fGapFill.parameters.end(), parameter))
+        return NULL;
+    return GetContiguousProposalPrior(parameter);
 }
 
 // --------------------------------------------------------
@@ -1743,7 +1812,7 @@ void BCEngineMCMC::UpdateChainStatistics(unsigned chain)
         state.parameters = fMCMCStates[chain].parameters;
         state.log_probability = fMCMCStates[chain].log_probability;
         for (unsigned p = 0; p < GetNParameters(); ++p)
-            if (const BCDisjointFlatPrior* prior = GetContiguousProposalPrior(p))
+            if (const BCDisjointFlatPrior* prior = GetChainContiguousProposalPrior(chain, p))
                 state.parameters[p] = prior->ToContiguous(state.parameters[p]);
         proposal.Update(state);
     }
@@ -1801,9 +1870,14 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
     if (filename.empty() || fMCMCPhase == kUnsetPhase ||
         fMCMCStates.size() != GetNChains() || fMCMCProposalFunctionScaleFactor.size() != GetNChains())
         throw std::logic_error("SaveProposalFunction requires an initialized, tuned proposal");
-    if (fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized > 0 &&
-        fMCMCCurrentIteration >= 0 && fMCMCCurrentIteration < fMCMCNIterationsPreRunFactorized)
+    // During a prerun's factorized phase the joint proposal is not trained yet. The sweep
+    // counter alone cannot tell: main-run and fixed-kernel sweeps (also manual ones after
+    // a run, which count from zero again) always use the joint kernel.
+    if (fMCMCProposeMultivariate && fMCMCCurrentIteration >= 0 && !UseMultivariateProposal())
         throw std::logic_error("Cannot save multivariate proposal before completing factorized warm-up");
+    if (!fMCMCProposeMultivariate && fMCMCProposalScaleFactorsJoint)
+        throw std::logic_error("SaveProposalFunction: the scale factors are joint-proposal multipliers, but factorized "
+                               "proposals are selected; take a step with them before saving");
     const unsigned n = GetNParameters(), d = GetNFreeParameters();
     ValidateProposalParameterNames(GetParameters(), filename);
     for (unsigned c = 0; c < GetNChains(); ++c) {
@@ -1825,8 +1899,8 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out << std::setprecision(std::numeric_limits<double>::max_digits10);
         const bool optimized = fProposalCache.optimized_ladder;
-        const auto factorized_updates = fProposalCache.prior_factorized_updates + fWarmup.status.factorized_scale_updates;
-        const auto joint_updates = fProposalCache.prior_joint_updates + fWarmup.status.joint_scale_updates;
+        const auto factorized_updates = fProposalCache.prior_factorized_updates + fProposalScaleUpdates.factorized;
+        const auto joint_updates = fProposalCache.prior_joint_updates + fProposalScaleUpdates.joint;
         const unsigned version = fRValueHistory.samples ? 4 :
             ((factorized_updates || joint_updates) ? 3 : (optimized ? 2 : 1));
         out << "BAT_MPI_PROPOSAL " << version << '\n' << n << ' ' << d << ' ' << GetNChains() << ' '
@@ -2032,6 +2106,7 @@ void BCEngineMCMC::InitializeFromProposalFunction()
     // Saved positions are initial guesses only. Evaluate the current likelihood
     // and priors. Convergence decisions and production statistics start fresh.
     fPT.temperatures = temperatures;
+    FoldLoadedGapPositions(positions);
     SetInitialPositions(positions);
     if (fProposalCache.resume_adaptation && multivariate && fMCMCNIterationsPreRunFactorized > 0)
         BCLog::OutSummary(Form("The saved joint proposal is used from the first sweep: the %u configured factorized pre-run iterations are skipped.",
@@ -2134,6 +2209,19 @@ void BCEngineMCMC::UpdateReplicaJourneys()
     }
 }
 
+double BCEngineMCMC::PTSwapLogRatio(unsigned a, unsigned b, double& shift_a, double& shift_b) const
+{
+    const ChainState& A = fMCMCStates[a];
+    const ChainState& B = fMCMCStates[b];
+    // Gap filling: the two targets also differ in the weight of the gaps. The log prior
+    // of x_b changes by shift_b when it moves to a, that of x_a by shift_a (-inf: a state
+    // inside a gap cannot enter a temperature with weight 0).
+    shift_b = GapFillPriorShift(B.parameters, b, a);
+    shift_a = GapFillPriorShift(A.parameters, a, b);
+    return (1. / GetChainTemperature(a) - 1. / GetChainTemperature(b)) * (B.log_likelihood - A.log_likelihood)
+           + (shift_a + shift_b);
+}
+
 void BCEngineMCMC::ExchangeReplicas()
 {
     RecordPTTemperatureRejections();
@@ -2146,8 +2234,8 @@ void BCEngineMCMC::ExchangeReplicas()
             const unsigned a = t * ladders + l, b = (t + 1) * ladders + l;
             ++fPT.attempts[t];
             ++fPT.ladder_attempts[t*ladders+l];
-            const double delta = (1. / fPT.temperatures[t] - 1. / fPT.temperatures[t+1]) *
-                                 (fMCMCStates[b].log_likelihood - fMCMCStates[a].log_likelihood);
+            double shift_a, shift_b;
+            const double delta = PTSwapLogRatio(a, b, shift_a, shift_b);
             const bool accepted = delta >= 0. || std::log(fMCMCThreadLocalStorage[a].rng->Rndm()) < delta;
             RecordPTDiagnosticSwap(a, b, accepted);
             if (accepted) {
@@ -2158,6 +2246,10 @@ void BCEngineMCMC::ExchangeReplicas()
                 std::swap(fMCMCStates[a].log_likelihood, fMCMCStates[b].log_likelihood);
                 std::swap(fMCMCStates[a].log_prior, fMCMCStates[b].log_prior);
                 std::swap(fMCMCStates[a].log_probability, fMCMCStates[b].log_probability);
+                fMCMCStates[a].log_prior += shift_b;
+                fMCMCStates[a].log_probability += shift_b;
+                fMCMCStates[b].log_prior += shift_a;
+                fMCMCStates[b].log_probability += shift_a;
                 std::swap(fPT.replica_ids[a], fPT.replica_ids[b]);
                 ++fPT.accepts[t];
                 ++fPT.ladder_accepts[t*ladders+l];
@@ -2181,6 +2273,9 @@ bool BCEngineMCMC::AcceptOrRejectPoint(unsigned parameter)
         std::fill(send.begin(), send.end(), 0.);
         const unsigned count = std::min<unsigned>(procnum, fMCMCNChains - first);
         std::vector<bool> valid(count, false);
+        // Evaluation code per replica: 1 = LogEval, kGapFillEvaluation = likelihood alone
+        // (inside a filled gap), 0 = not sent (invalid, or inside a gap at weight 0).
+        std::vector<double> code(count, 0.);
         bool any_valid = false;
         for (unsigned j = 0; j < count; ++j) {
             const unsigned c = first + j;
@@ -2189,9 +2284,10 @@ bool BCEngineMCMC::AcceptOrRejectPoint(unsigned parameter)
             std::vector<double>& x = fMCMCThreadLocalStorage[c].parameters;
             valid[j] = UseMultivariateProposal()
                 ? GetProposalPointMetropolis(c, x) : GetProposalPointMetropolis(c, parameter, x);
-            if (valid[j]) {
+            if (valid[j]) code[j] = GapFillEvaluationCode(c, x);
+            if (code[j] != 0.) {
                 any_valid = true;
-                send[j * buffsize] = 1.;
+                send[j * buffsize] = code[j];
                 std::copy(x.begin(), x.end(), send.begin() + j * buffsize + 1);
             }
         }
@@ -2199,36 +2295,38 @@ bool BCEngineMCMC::AcceptOrRejectPoint(unsigned parameter)
             MPI_Scatter(send.data(), buffsize, MPI_DOUBLE, recv.data(), buffsize,
                         MPI_DOUBLE, 0, MPI_COMM_WORLD);
             double value = -std::numeric_limits<double>::infinity();
-            if (recv[0] == 1.) {
+            if (recv[0] == 1. || recv[0] == kGapFillEvaluation) {
                 UpdateChainIndex(first);
                 const std::vector<double> pars(recv.begin() + 1, recv.end());
-                value = LogEval(pars);
+                value = recv[0] == 1. ? LogEval(pars) : LogLikelihoodForGapFill(pars);
             }
             MPI_Gather(&value, 1, MPI_DOUBLE, values.data(), 1, MPI_DOUBLE, 0, MPI_COMM_WORLD);
         }
         for (unsigned j = 0; j < count; ++j) {
             const unsigned c = first + j;
             bool accept = false;
-            if (valid[j] && std::isfinite(values[j])) {
+            // A proposal inside a gap at weight 0 has zero prior: as before, it counts
+            // as valid with a nonfinite posterior, but is no longer evaluated.
+            const bool finite = code[j] != 0. && std::isfinite(values[j]);
+            if (finite) {
                 UpdateChainIndex(c);
                 ThreadLocalStorage& tls = fMCMCThreadLocalStorage[c];
-                const double prior = LogAPrioriProbability(tls.parameters);
-                const double likelihood = values[j] - prior;
+                double prior, likelihood, probability;
+                GapFillSplit(c, tls.parameters, code[j], values[j], prior, likelihood, probability);
                 const ChainState& old = fMCMCStates[c];
                 const double delta = GetParallelTempering()
                     ? (likelihood - old.log_likelihood) / GetChainTemperature(c) + prior - old.log_prior
-                    : values[j] - old.log_probability;
+                    : probability - old.log_probability;
                 if (std::isfinite(prior) && std::isfinite(likelihood) &&
                     (delta >= 0. || std::log(tls.rng->Rndm()) < delta)) {
-                    tls.log_probability = values[j];
+                    tls.log_probability = probability;
                     tls.log_prior = prior;
                     tls.log_likelihood = likelihood;
                     fMCMCStates[c] = tls;
                     accept = true;
                 }
             }
-            RecordPTDiagnosticLocalMove(c, UseMultivariateProposal(),
-                valid[j], valid[j] && std::isfinite(values[j]), accept);
+            RecordPTDiagnosticLocalMove(c, UseMultivariateProposal(), valid[j], finite, accept);
             double& efficiency = fMCMCStatistics[c].efficiency[parameter];
             efficiency += ((accept ? 1. : 0.) - efficiency) /
                           (fMCMCStatistics[c].n_samples_efficiency + 1.);
@@ -2256,6 +2354,7 @@ bool BCEngineMCMC::GetChosenNewPointMetropolis()
 bool BCEngineMCMC::GetNewPointMetropolis()
 {
     bool return_value = true;
+    PrepareProposalFunction();
 
     if (!UseMultivariateProposal()) {
         /* run over parameters one at a time */
@@ -2286,6 +2385,7 @@ bool BCEngineMCMC::GetNewPointMetropolis()
     ++fMCMCCurrentIteration;
     if (GetParallelTempering() && fMCMCCurrentIteration % fPT.swap_interval == 0)
         ExchangeReplicas();
+    RecordGapFillSweep();
     FinishPTDiagnosticsSweep();
     return return_value; // HEPfit note: return_value is unused anywhere in BCEngineMCMC
 }
@@ -2375,30 +2475,32 @@ void BCEngineMCMC::InitializeProposalCovariances()
     if (!fMCMCProposeMultivariate)
         return;
 
-    // Start from a diagonal covariance over the free parameters.
-    TMatrixDSym S0(GetNFreeParameters());
-    unsigned I = 0;
-    for (unsigned i = 0; i < GetNParameters(); ++i)
-        if (!(GetParameter(i).Fixed())) {
-            if (GetContiguousProposalPrior(i)) {
-                // Flat on the gap-free coordinate the proposal steps in, within the limits.
-                const std::pair<double, double> range = GetContiguousProposalRange(i);
-                S0[I][I] = (range.second - range.first) * (range.second - range.first) / 12;
-            } else if (GetParameter(i).GetPrior() != NULL) {
-                S0[I][I] = GetParameter(i).GetPriorVariance();
-                if (!std::isfinite(S0[I][I]))
-                    S0[I][I] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
-            } else
-                S0[I][I] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
-            ++I;
-        }
-
-    fMultivariateProposalFunctionCovariance.assign(fMCMCNChains, S0);
+    // Start from a diagonal covariance over the free parameters, in each chain's
+    // proposal coordinates (gap filling makes them differ between temperatures).
+    const unsigned I = GetNFreeParameters();
+    fMultivariateProposalFunctionCovariance.assign(fMCMCNChains, TMatrixDSym(I));
     fMultivariateProposalFunctionCholeskyDecomposition.assign(fMCMCNChains, TMatrixD(I, I));
-    for (unsigned c = 0; c < fMCMCNChains; ++c)
+    for (unsigned c = 0; c < fMCMCNChains; ++c) {
+        TMatrixDSym& S0 = fMultivariateProposalFunctionCovariance[c];
+        unsigned k = 0;
+        for (unsigned i = 0; i < GetNParameters(); ++i)
+            if (!(GetParameter(i).Fixed())) {
+                if (GetChainContiguousProposalPrior(c, i)) {
+                    // Flat on the gap-free coordinate the proposal steps in, within the limits.
+                    const std::pair<double, double> range = GetContiguousProposalRange(i);
+                    S0[k][k] = (range.second - range.first) * (range.second - range.first) / 12;
+                } else if (GetParameter(i).GetPrior() != NULL) {
+                    S0[k][k] = GetParameter(i).GetPriorVariance();
+                    if (!std::isfinite(S0[k][k]))
+                        S0[k][k] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
+                } else
+                    S0[k][k] = GetParameter(i).GetRangeWidth() * GetParameter(i).GetRangeWidth() / 12;
+                ++k;
+            }
         for (unsigned i = 0; i < I; ++i)
             fMultivariateProposalFunctionCholeskyDecomposition[c][i][i] =
                 sqrt(fMCMCProposalFunctionScaleFactor[c][0] * S0[i][i]);
+    }
 }
 
 // --------------------------------------------------------
@@ -2486,6 +2588,7 @@ bool BCEngineMCMC::MetropolisPreRun()
             fWarmup.scale_target, fWarmup.scale_gain, fWarmup.scale_decay, staged ? "staged" : "legacy"));
     BeginPTDiagnostics("prerun");
     BeginIntervalJumpPhase("prerun");
+    BeginGapFillPhase("prerun");
 
     unsigned nIterationsPreRunCheck = fMCMCNIterationsPreRunCheck;
 
@@ -2812,6 +2915,7 @@ bool BCEngineMCMC::MetropolisPreRun()
 
     EndPTDiagnostics();
     EndIntervalJumpPhase();
+    EndGapFillPhase();
     fRValueHistoryBase = RValueHistory();
     fWarmup.status.adaptation_complete = true;
     fWarmup.status.stop_reason = staged ? "adaptation_budget_exhausted" :
@@ -2827,6 +2931,12 @@ bool BCEngineMCMC::MetropolisPreRun()
         fWarmup.status.settling_complete = true; // No additional settling requested by legacy policy.
         UpdatePreRunStatusOutput();
     }
+    // A legacy prerun can stop inside the factorized phase of a joint warmup, before the
+    // joint proposal is trained. SaveProposalFunction() sees a completed prerun, whose
+    // steps use the joint kernel, so check here.
+    if (!fProposalCache.output.empty() && fMCMCProposeMultivariate && fMCMCCurrentIteration >= 0 &&
+        fMCMCCurrentIteration < int(fMCMCNIterationsPreRunFactorized))
+        throw std::logic_error("Cannot save multivariate proposal before completing factorized warm-up");
     if (!fProposalCache.output.empty()) SaveProposalFunction(fProposalCache.output);
 
     // reset current iteration
@@ -3027,6 +3137,7 @@ bool BCEngineMCMC::Metropolis()
     fMCMCCurrentIteration = 0;
     BeginPTDiagnostics("production");
     BeginIntervalJumpPhase("production");
+    BeginGapFillPhase("production");
 
     BCLog::OutSummary(Form(" --> Perform MCMC run with %i chains, each with %i iterations.", fMCMCNChains, fMCMCNIterationsRun));
 
@@ -3065,6 +3176,7 @@ bool BCEngineMCMC::Metropolis()
 
     EndPTDiagnostics();
     EndIntervalJumpPhase();
+    EndGapFillPhase();
     BCLog::OutSummary(Form(" --> Markov chains ran for %i iterations.", fMCMCNIterationsRun));
 
     // reset total stats
@@ -3156,6 +3268,130 @@ void BCEngineMCMC::ResetResults()
 }
 
 // --------------------------------------------------------
+void BCEngineMCMC::InitializeProposalScaleFactors(bool joint, bool use_initial)
+{
+    fMCMCProposalScaleFactorsJoint = joint;
+    const std::vector<double> none;
+    const std::vector<double>& initial = use_initial ? fMCMCInitialScaleFactors : none;
+    if (joint) {
+        // if multivariate
+
+        // if only one scale factor is set, use for all chains
+        if (initial.size() == 1) {
+            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, initial);
+        }
+        // if one scale factor set per chain:
+        else if (initial.size() == fMCMCNChains) {
+            fMCMCProposalFunctionScaleFactor.resize(fMCMCNChains);
+            for (unsigned i = 0; i < fMCMCNChains; ++i)
+                fMCMCProposalFunctionScaleFactor[i].assign(1, initial[i]);
+        }
+        // else initialize proposal function scale factors to 2.38^2 / number of dimensions
+        else {
+            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, std::vector<double>(1, 2.38 * 2.38 / GetNFreeParameters()));
+        }
+    }
+    // else factorized proposal
+    else {
+
+        // if provided by user
+        if (initial.size() == GetNParameters()) {
+            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, initial);
+        }
+        // else calculate from priors
+        else {
+            std::vector<double> temp;
+            for (unsigned i = 0; i < GetNParameters(); ++i)
+                if (GetParameter(i).Fixed() || GetParameter(i).GetRangeWidth() == 0)
+                    temp.push_back(1);
+                else {
+                    double var = GetParameter(i).GetPriorVariance();
+                    if (var > 0 && std::isfinite(var))
+                        temp.push_back(sqrt(var) / GetParameter(i).GetRangeWidth());
+                    else
+                        temp.push_back(1. / sqrt(12));
+                }
+            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, temp);
+        }
+        // set fixed parameters' scale factors to zero
+        for (unsigned i = 0; i < GetNParameters(); ++i)
+            if (GetParameter(i).Fixed())
+                for (unsigned c = 0; c < GetNChains(); ++c)
+                    fMCMCProposalFunctionScaleFactor[c][i] = 0;
+    }
+}
+
+// --------------------------------------------------------
+void BCEngineMCMC::PrepareProposalFunction()
+{
+    // Metropolis() and its prerun set up the proposal they use. Manual stepping
+    // (MCMCInitialize(), then GetNewPointMetropolis()) has only the scale factors that
+    // MCMCInitialize() sets for one kind, and SetProposeMultivariate() or SetPrecision()
+    // may switch the kind after initialization. Set up what the kind used now lacks.
+    const unsigned n = fMCMCNChains, I = GetNFreeParameters();
+    if (fMCMCStates.size() != n || fMCMCStatistics.size() != n)
+        throw std::runtime_error("BCEngineMCMC::GetNewPointMetropolis: the number of chains changed after MCMC "
+                                 "initialization; initialize again");
+    if (UseMultivariateProposal()) {
+        const auto square = [I](const TMatrixTBase<double>& m)
+        { return m.GetNrows() == static_cast<int>(I) && m.GetNcols() == static_cast<int>(I); };
+        bool ready = fMultivariateProposalFunctionCholeskyDecomposition.size() == n;
+        for (unsigned c = 0; ready && c < n; ++c)
+            ready = square(fMultivariateProposalFunctionCholeskyDecomposition[c]);
+        if (!ready) {
+            bool covariance = fMultivariateProposalFunctionCovariance.size() == n;
+            for (unsigned c = 0; covariance && c < n; ++c)
+                covariance = square(fMultivariateProposalFunctionCovariance[c]);
+            if (covariance) // as Metropolis() does
+                CalculateCholeskyDecompositions();
+            else {
+                // No joint proposal yet: start from the prior covariance, as a prerun does.
+                // Scale factors set up for factorized moves are step widths, zero for a
+                // fixed parameter, and the initial scale factors were applied to them:
+                // take the default multiplier.
+                bool multipliers = fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
+                for (unsigned c = 0; multipliers && c < n; ++c)
+                    multipliers = !fMCMCProposalFunctionScaleFactor[c].empty();
+                if (!multipliers)
+                    InitializeProposalScaleFactors(true, false);
+                InitializeProposalCovariances();
+                ResetProposalAdaptationHistory();
+                BCLog::OutDetail("BCEngineMCMC::GetNewPointMetropolis: joint proposals start from the prior covariance.");
+            }
+        }
+        // From the first joint sweep on, each chain's first scale factor is its covariance
+        // multiplier, also after a factorized-first prerun, whose vectors keep their other
+        // per-parameter entries: factorized moves after a switch must not take them for
+        // step widths.
+        fMCMCProposalScaleFactorsJoint = true;
+    } else {
+        bool ready = !fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
+        for (unsigned c = 0; ready && c < n; ++c)
+            ready = fMCMCProposalFunctionScaleFactor[c].size() == GetNParameters();
+        if (!ready) { // after joint sweeps: widths from the priors
+            InitializeProposalScaleFactors(false, false);
+            // The joint covariance and transform belong to the multipliers just replaced:
+            // drop them, so that a switch back starts the joint proposal over consistently.
+            fMultivariateProposalFunctionCovariance.clear();
+            fMultivariateProposalFunctionCholeskyDecomposition.clear();
+            ResetProposalAdaptationHistory();
+        }
+    }
+}
+
+// --------------------------------------------------------
+void BCEngineMCMC::ResetProposalAdaptationHistory()
+{
+    // A saved proposal carries these counts, which set the gain of resumed adaptation;
+    // the loader rejects a factorized proposal with joint updates. The warmup status keeps
+    // its own counts: they report the updates made.
+    fMultivariateCovarianceUpdates = 0;
+    fProposalScaleUpdates = ProposalScaleUpdates();
+    fProposalCache.prior_factorized_updates = 0;
+    fProposalCache.prior_joint_updates = 0;
+}
+
+// --------------------------------------------------------
 void BCEngineMCMC::MCMCInitialize()
 {
     if (fMCMCNChains == 0 || (!fPT.temperatures.empty() &&
@@ -3165,12 +3401,17 @@ void BCEngineMCMC::MCMCInitialize()
     ResetPreRunStatus();
     ClearRValueHistory();
     InitializeIntervalJumps();
+    InitializeGapFill();
     fProposalCache.loaded = false;
     fProposalCache.optimized_ladder = false;
     fProposalCache.prior_factorized_updates = 0;
     fProposalCache.prior_joint_updates = 0;
+    fProposalScaleUpdates = ProposalScaleUpdates();
     // reset phase
     fMCMCPhase = BCEngineMCMC::kUnsetPhase;
+    // First sweep, as in the prerun, which sets it again (as do the warmup and the main
+    // run); this keeps manual stepping after MCMCInitialize() well defined.
+    fMCMCCurrentIteration = 0;
 
     // reset convergence
     fMCMCNIterationsConvergenceGlobal = -1;
@@ -3197,52 +3438,11 @@ void BCEngineMCMC::MCMCInitialize()
     CreateHistograms(false);
 
     // set scale factors
-    if (fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized == 0) {
-        // if multivariate
-
-        // if only one scale factor is set, use for all chains
-        if (fMCMCInitialScaleFactors.size() == 1) {
-            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, fMCMCInitialScaleFactors);
-        }
-        // if one scale factor set per chain:
-        else if (fMCMCInitialScaleFactors.size() == fMCMCNChains) {
-            fMCMCProposalFunctionScaleFactor.resize(fMCMCNChains);
-            for (unsigned i = 0; i < fMCMCNChains; ++i)
-                fMCMCProposalFunctionScaleFactor[i].assign(1, fMCMCInitialScaleFactors[i]);
-        }
-        // else initialize proposal function scale factors to 2.38^2 / number of dimensions
-        else {
-            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, std::vector<double>(1, 2.38 * 2.38 / GetNFreeParameters()));
-        }
-    }
-    // else factorized proposal
-    else {
-
-        // if provided by user
-        if (fMCMCInitialScaleFactors.size() == GetNParameters()) {
-            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, fMCMCInitialScaleFactors);
-        }
-        // else calculate from priors
-        else {
-            std::vector<double> temp;
-            for (unsigned i = 0; i < GetNParameters(); ++i)
-                if (GetParameter(i).Fixed() || GetParameter(i).GetRangeWidth() == 0)
-                    temp.push_back(1);
-                else {
-                    double var = GetParameter(i).GetPriorVariance();
-                    if (var > 0 && std::isfinite(var))
-                        temp.push_back(sqrt(var) / GetParameter(i).GetRangeWidth());
-                    else
-                        temp.push_back(1. / sqrt(12));
-                }
-            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, temp);
-        }
-        // set fixed parameters' scale factors to zero
-        for (unsigned i = 0; i < GetNParameters(); ++i)
-            if (GetParameter(i).Fixed())
-                for (unsigned c = 0; c < GetNChains(); ++c)
-                    fMCMCProposalFunctionScaleFactor[c][i] = 0;
-    }
+    InitializeProposalScaleFactors(fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized == 0);
+    // A fresh start drops the previous run's joint proposal: the prerun builds a new one,
+    // a loaded proposal cache restores its own, and manual stepping builds one on demand.
+    fMultivariateProposalFunctionCovariance.clear();
+    fMultivariateProposalFunctionCholeskyDecomposition.clear();
 
     // before we set the initial position and evaluate the likelihood, it's time to let the user initialize the model with #chains etc. fixed
     MCMCUserInitialize();
@@ -3257,7 +3457,7 @@ void BCEngineMCMC::MCMCInitialize()
             for (unsigned c = 0; c < fMCMCNChains; ++c) {
                 fMCMCThreadLocalStorage[c].parameters = GetParameters().GetRangeCenters();
                 UpdateChainIndex(c);
-                LogEval(fMCMCThreadLocalStorage[c].parameters);
+                EvaluateInitialPoint(c);
                 if (!std::isfinite(fMCMCThreadLocalStorage[c].log_probability))
                     throw std::runtime_error("BCEngineMCMC::MCMCInitialize : Range center as initial point yields invalid probability.");
                 fMCMCStates[c] = fMCMCThreadLocalStorage[c];
@@ -3272,7 +3472,7 @@ void BCEngineMCMC::MCMCInitialize()
                 for (unsigned n = 0; n < fInitialPositionAttemptLimit && !std::isfinite(fMCMCThreadLocalStorage[c].log_probability); ++n) {
                     fMCMCThreadLocalStorage[c].parameters = GetParameters().GetUniformRandomValues(fMCMCThreadLocalStorage[c].rng);
                     UpdateChainIndex(c);
-                    LogEval(fMCMCThreadLocalStorage[c].parameters);
+                    EvaluateInitialPoint(c);
                 }
                 if (!std::isfinite(fMCMCThreadLocalStorage[c].log_probability))
                     throw std::runtime_error(Form("BCEngineMCMC::MCMCInitialize : Could not generate uniformly distributed initial point with valid probability in %u tries.", fInitialPositionAttemptLimit));
@@ -3300,7 +3500,7 @@ void BCEngineMCMC::MCMCInitialize()
                     throw std::runtime_error("BCEngineMCMC::MCMCInitialize : User-defined initial point is out of bounds.");
                 } else {
                     UpdateChainIndex(c);
-                    LogEval(fMCMCThreadLocalStorage[c].parameters);
+                    EvaluateInitialPoint(c);
                     if (!std::isfinite(fMCMCThreadLocalStorage[c].log_probability)) {
                         BCLog::OutDebug(Form("Initial point of chain %d", c));
                         PrintParameters(fMCMCThreadLocalStorage[c].parameters, BCLog::OutDebug);
@@ -3326,7 +3526,7 @@ void BCEngineMCMC::MCMCInitialize()
                         throw std::runtime_error("BCEngineMCMC::MCMCInitialize : Could not generate random point within limits.");
 
                     UpdateChainIndex(c);
-                    LogEval(fMCMCThreadLocalStorage[c].parameters);
+                    EvaluateInitialPoint(c);
                 }
                 if (!std::isfinite(fMCMCThreadLocalStorage[c].log_probability))
                     throw std::runtime_error(Form("BCEngineMCMC::MCMCInitialize : Could not generate initial point from prior with valid probability in %u tries.", fInitialPositionAttemptLimit));

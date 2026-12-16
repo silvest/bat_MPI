@@ -55,6 +55,10 @@ class BCDisjointFlatPrior;
  * (SetIntervalJumps). */
 #define BAT_HAS_INTERVAL_JUMPS 1
 
+/** Defined when BCEngineMCMC can fill the gaps of disjoint flat priors in hot
+ * parallel-tempering replicas (SetPTGapFill). */
+#define BAT_HAS_PT_GAP_FILL 1
+
 // ---------------------------------------------------------
 
 class BCEngineMCMC
@@ -444,6 +448,84 @@ public:
     std::vector<IntervalJumpCounts> GetIntervalJumpStatistics(const std::string& phase) const;
     /** Write the statistics CSV described at SetIntervalJumpOutput(). */
     void WriteIntervalJumpStatistics(const std::string& filename) const;
+    /** Optional gap filling for parallel tempering: hot replicas may sample inside the
+     * gaps of BCDisjointFlatPrior parameters, so they cross from one interval to another
+     * with ordinary local moves, while the cold replicas keep the true prior.
+     *
+     * `weights` has one entry per temperature, in the order of SetParallelTempering():
+     * at temperature index t, the prior density of each filled parameter inside a gap
+     * between two of its intervals is weights[t] times its density on the intervals.
+     * weights[0] must be 0, so T = 1 samples the true prior; the weights must not
+     * decrease, must lie in [0, 1], and at least one must be positive. The replicas at
+     * index t then sample
+     *   pi_t(x) ~ L(x)^(1/T_t) p(fold(x)) weights[t]^n(x),
+     * where n(x) counts the filled coordinates inside a gap and fold(x) moves each of
+     * them to the nearest edge of an adjacent interval, where the flat density is the
+     * same. This assumes the prior factorizes over the filled parameters, as with one
+     * BCDisjointFlatPrior per parameter and BCModel's default LogAPrioriProbability().
+     * Local moves, interval jumps, replica exchanges and prerun reseeding all use the
+     * replica's own pi_t; where w_t > 0, local moves propose a filled parameter in the
+     * parameter itself rather than in its gap-free coordinate. An exchange between
+     * indices a and b gains the prior factor
+     * (w_a/w_b)^(n(x_b) - n(x_a)), so a state with a coordinate inside a gap never
+     * enters an index with weight 0. Every pi_t is a valid target and pi_0 is the
+     * posterior, so the cold chains stay exact; the weights only change how states
+     * travel. Keep them small next to the cold end: a state with n coordinates in gaps
+     * moves down from weight w_hot to w_cold with probability ~ (w_cold/w_hot)^n.
+     *
+     * `parameters` names the filled free parameters; each needs a BCDisjointFlatPrior
+     * with at least two intervals overlapping its limits (unequal widths are allowed).
+     * Empty means every such parameter. Temperature tuning (SetPTTemperatureAdaptation)
+     * moves the temperatures, not the weights: weights stay with the temperature index.
+     * Its rejection estimates use the full exchange ratio, gap factor included.
+     *
+     * A point with a filled coordinate inside a gap is evaluated with
+     * LogLikelihoodForGapFill(): MPI workers receive evaluation code
+     * kGapFillEvaluation (6) instead of 1 and must answer with the log-likelihood alone.
+     * Proposals inside a gap at weight 0 are rejected without evaluation, as before.
+     * Statistics per phase and temperature index go to SetPTGapFillOutput(). The log
+     * prior written to the PT diagnostics includes the n(x) log(weight) term. A saved
+     * proposal cache may hold hot positions inside gaps; loaded into a run that does
+     * not fill that gap at that slot, they start from the nearest interval edge.
+     * Empty weights disable the feature (default): no evaluations, random numbers or
+     * files change. Configure before MCMC initialization; the parameters
+     * are checked here when they exist, and again at MCMC initialization.
+     * SetPrecision() copies these settings, but refuses to change them, or the number
+     * of temperatures and replicas, on an engine that has started sampling. */
+    void SetPTGapFill(const std::vector<double>& weights,
+                      const std::vector<std::string>& parameters = std::vector<std::string>());
+    bool GetPTGapFill() const { return !fGapFill.weights.empty(); }
+    const std::vector<double>& GetPTGapFillWeights() const { return fGapFill.weights; }
+    /** Filled free parameters, as found at the last MCMC initialization (or at
+     * SetPTGapFill() or SetPrecision()). */
+    const std::vector<unsigned>& GetPTGapFillParameters() const { return fGapFill.parameters; }
+    /** MPI evaluation code for a point with a filled coordinate inside a gap: the
+     * worker returns LogLikelihood() alone. Code 1 asks for LogEval(), 0 for nothing. */
+    static constexpr double kGapFillEvaluation = 6.;
+    /** Log-likelihood alone, for points whose prior is replaced by gap filling.
+     * BCModel returns LogLikelihood(); the default throws std::logic_error. */
+    virtual double LogLikelihoodForGapFill(const std::vector<double>& parameters);
+    /** Number of filled coordinates of x strictly inside a gap between two of their
+     * intervals. If `folded` is given, it receives x with each of them moved to the
+     * nearest edge of an adjacent interval. */
+    unsigned CountGapCoordinates(const std::vector<double>& x, std::vector<double>* folded = nullptr) const;
+    /** Optional statistics CSV, rewritten at every PT diagnostics checkpoint (every 1000
+     * sweeps without PT diagnostics) and at the end of each phase. Defaults to the PT
+     * diagnostics prefix + "pt_gap_fill.csv"; otherwise no file is written. Columns:
+     * phase, sweeps, temperature_index, temperature, weight, replica_sweeps,
+     * sweeps_in_gap, fraction_in_gap, mean_gap_coordinates, counted after the exchanges
+     * of every sweep and summed over ladders. Not copied with an engine. */
+    void SetPTGapFillOutput(const std::string& filename);
+    struct GapFillCounts {
+        unsigned long long replica_sweeps = 0; ///< replicas x sweeps at this index
+        unsigned long long sweeps_in_gap = 0;  ///< of which with a filled coordinate inside a gap
+        unsigned long long gap_coordinates = 0;///< sum of n(x) over them
+    };
+    /** Counters of a phase ("prerun", "warmup", "production") per temperature index;
+     * empty if that phase did not run. */
+    std::vector<GapFillCounts> GetPTGapFillStatistics(const std::string& phase) const;
+    /** Write the statistics CSV described at SetPTGapFillOutput(). */
+    void WritePTGapFillStatistics(const std::string& filename) const;
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -545,7 +627,9 @@ public:
     /** Last diagnostic R per parameter, with NaN for fixed parameters.
      * Returns an empty vector before a diagnostic snapshot is available. */
     std::vector<double> GetPreRunRValueHistory() const;
-    /** Save the current proposal and replica positions immediately. */
+    /** Save the current proposal and replica positions immediately. Throws
+     * std::logic_error if the scale factors are joint multipliers while factorized
+     * proposals are selected: after such a switch, take a step before saving. */
     void SaveProposalFunction(const std::string& filename) const;
     bool GetProposalFunctionLoaded() const { return fProposalCache.loaded; }
 
@@ -1268,9 +1352,18 @@ public:
     { if (other) SetPrecision(*other); }
 
     /**
-     * Copy precision for the MCMC run from other model. Interval-jump settings are
-     * copied, but the eligible parameters are found again from this model's own
-     * parameters (which throws std::invalid_argument for an unsupported layout). */
+     * Copy precision for the MCMC run from other model. Interval-jump and gap-filling
+     * settings are copied, but the eligible parameters are found again from this model's
+     * own parameters (which throws std::invalid_argument for an unsupported layout).
+     * Gap filling changes the hot targets, and an engine whose states MCMC initialization
+     * has filled (also by MCMCInitialize() alone, for manual stepping) keeps its states and
+     * cached densities until ResetResults(): there a different gap-filling configuration
+     * (weights or filled parameters) throws std::logic_error, and so does, with gap
+     * filling on, a different number of temperatures or replicas (the temperatures
+     * themselves may change). These checks run before anything is changed. Of the
+     * parallel-tempering state, the temperatures and the swap interval are copied; the
+     * replica identities and exchange counters stay this engine's own while its states
+     * exist and the ladder layout is unchanged, and are reset for its layout otherwise. */
     void SetPrecision(const BCEngineMCMC& other);
 
     /**
@@ -1607,6 +1700,12 @@ public:
     const BCDisjointFlatPrior* GetContiguousProposalPrior(unsigned parameter) const;
 
     /**
+     * As GetContiguousProposalPrior(), for the proposals of one chain: NULL for a
+     * parameter whose gaps that chain fills (SetPTGapFill), which it proposes in the
+     * parameter itself. */
+    const BCDisjointFlatPrior* GetChainContiguousProposalPrior(unsigned chain, unsigned parameter) const;
+
+    /**
      * Whether any free parameter is proposed in a contiguous coordinate. */
     bool HasContiguousProposals() const;
 
@@ -1618,6 +1717,17 @@ public:
 
     /**
      * Generate a new point using the Metropolis algorithm for all chains.
+     * For manual stepping after MCMCInitialize(), it first sets up what the proposal
+     * kind in use lacks: MCMCInitialize() sets scale factors for one kind only, and
+     * SetProposeMultivariate() or SetPrecision() may switch the kind afterwards. Joint
+     * proposals then start from the prior covariance, as at the start of a prerun, with
+     * the default multiplier 2.38^2 / (free parameters) after a switch; factorized moves
+     * after a switch start from widths derived from the priors, and drop the joint
+     * covariance and transform, so that switching back starts the joint proposal over.
+     * A proposal started over has no adaptation history: its update counts, including
+     * those of a loaded proposal, are reset (GetPreRunStatus() still reports the updates
+     * the warmup made). After a completed prerun, steps use the
+     * trained joint proposal, if joint proposals are selected.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
 
@@ -1994,6 +2104,12 @@ protected:
      * First index is for the chain,
      * second index is for the parameters (if not using Multivariate proposal function). */
     std::vector<std::vector<double> > fMCMCProposalFunctionScaleFactor;
+    /** Whether the scale factors hold joint-proposal multipliers (a covariance multiplier
+     * in each chain's first entry) rather than factorized step widths (one relative width
+     * per parameter). Set where the scale factors are initialized, and from the first
+     * joint sweep on. Their length alone cannot tell: the factorized-first pre-run keeps
+     * per-parameter vectors for its joint phase, and a single parameter gives length 1. */
+    bool fMCMCProposalScaleFactorsJoint = false;
 
     /**
      * User-provided initial values of the scale factors of the factorized proposal function. */
@@ -2235,6 +2351,54 @@ protected:
     /** One interval-jump step for every replica (called once per sweep). */
     void ProposeIntervalJumps();
     void ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase);
+    struct GapFillPhase {
+        std::string name;
+        unsigned long long sweeps = 0;
+        std::vector<GapFillCounts> counts; // per temperature index
+    };
+    struct GapFilling {
+        std::vector<double> weights;      // per temperature index; empty: disabled
+        std::vector<std::string> names;   // requested parameters; empty: every eligible one
+        std::vector<unsigned> parameters; // filled free parameters
+        // Per filled parameter: the prior intervals overlapping its limits, sorted.
+        std::vector<std::vector<std::pair<double, double> > > intervals;
+        std::string output, path; // path: resolved at initialization
+        std::vector<GapFillPhase> phases; // current phase last
+        bool active = false;
+    } fGapFill;
+    /** Parameters filled for the requested names (empty: every eligible one) and their
+     * intervals; throws std::invalid_argument for unknown or unsupported names. */
+    void FindGapFillParameters(const std::vector<std::string>& names, std::vector<unsigned>& parameters,
+                               std::vector<std::vector<std::pair<double, double> > >& intervals) const;
+    void InitializeGapFill();
+    void BeginGapFillPhase(const std::string& phase);
+    void EndGapFillPhase();
+    /** Count the replicas with coordinates inside gaps (called once per sweep). */
+    void RecordGapFillSweep();
+    /** log(weight) of the chain's temperature index; -inf for weight 0. */
+    double GapFillLogWeight(unsigned chain) const;
+    /** MPI evaluation code of point x for chain: 1 (LogEval), kGapFillEvaluation
+     * (likelihood alone) or 0 (no evaluation, rejected: inside a gap at weight 0, or
+     * zero prior for another reason). Selects the chain (UpdateChainIndex) before it
+     * calls the prior, so that a prior using GetCurrentChain() sees its own replica. */
+    double GapFillEvaluationCode(unsigned chain, const std::vector<double>& x);
+    /** Prior, likelihood and posterior of x for chain from the value returned for `code`.
+     * Selects the chain before it calls the prior, as GapFillEvaluationCode(). */
+    void GapFillSplit(unsigned chain, const std::vector<double>& x, double code, double value,
+                      double& prior, double& likelihood, double& probability);
+    /** Change of the log prior of state x moved from chain `from` to chain `to`. */
+    double GapFillPriorShift(const std::vector<double>& x, unsigned from, unsigned to) const;
+    /** Log Metropolis ratio for exchanging the states of slots a and b (adjacent
+     * temperature indices, same ladder): the tempered likelihood difference plus the
+     * gap-filling prior shifts, returned in shift_a (state of a moved to b) and shift_b.
+     * Shared by the exchanges and the temperature-adaptation estimate, so that both
+     * use the same ratio. */
+    double PTSwapLogRatio(unsigned a, unsigned b, double& shift_a, double& shift_b) const;
+    /** Evaluate the chain's thread-local point at MCMC initialization. */
+    void EvaluateInitialPoint(unsigned chain);
+    /** Loaded starting positions: move coordinates inside a gap that this run does
+     * not fill at that slot to the nearest edge of an adjacent interval. */
+    void FoldLoadedGapPositions(std::vector<std::vector<double> >& positions) const;
     void InitializePreRunReseeding();
     unsigned ReseedStuckReplicas();
     unsigned ReseedStuckChains();
@@ -2293,9 +2457,12 @@ protected:
         std::string output;
         PreRunStatus status;
     } fWarmup;
+    // Joint proposals, if selected, except during a prerun's factorized phase. Once the
+    // prerun's adaptation is complete the sweep counter no longer tells: settling and
+    // manual steps after MetropolisPreRun() count from zero again.
     bool UseMultivariateProposal() const {
-        return fMCMCProposeMultivariate && (fMCMCPhase == kMainRun ||
-            fWarmup.fixed_kernel || fMCMCCurrentIteration >= int(fMCMCNIterationsPreRunFactorized));
+        return fMCMCProposeMultivariate && (fMCMCPhase == kMainRun || fWarmup.fixed_kernel ||
+            fWarmup.status.adaptation_complete || fMCMCCurrentIteration >= int(fMCMCNIterationsPreRunFactorized));
     }
     void ResetPreRunStatus();
     struct ScaleUpdateResult { bool all_efficient = true, adjustable = false, changed = false; };
@@ -2314,9 +2481,28 @@ protected:
         unsigned long long prior_factorized_updates = 0, prior_joint_updates = 0;
         ProposalCacheSettings() : warmup(1000), loaded(false), optimized_ladder(false) {}
     };
+    /** Smooth-scale updates of the proposal in use, made in this run. With the loaded
+     * proposal's prior counts they set the gain of further updates, and they are saved with
+     * the proposal. The warmup status counts every update of the run instead: the two
+     * differ once a manual switch of proposal kind starts a proposal over. */
+    struct ProposalScaleUpdates {
+        unsigned long long factorized = 0, joint = 0;
+    } fProposalScaleUpdates;
     ProposalCacheSettings fProposalCache;
     void InitializeFromProposalFunction();
     void InitializeProposalCovariances();
+    /** Scale factors as at MCMC initialization: one covariance multiplier per chain for
+     * joint proposals, else one relative step width per parameter. With use_initial false
+     * the initial scale factors (SetInitialScaleFactors()) are ignored, for a switch of
+     * proposal kind after initialization: they were applied to the other kind. */
+    void InitializeProposalScaleFactors(bool joint, bool use_initial = true);
+    /** Forget the adaptation of a proposal being replaced: covariance and smooth-scale
+     * update counts, also those inherited from a loaded proposal. The warmup status keeps
+     * its counts, a report of the updates made. */
+    void ResetProposalAdaptationHistory();
+    /** Before a sweep: set up what the proposal kind used now lacks (manual stepping, or
+     * a switch of kind after initialization); throws if the chain count changed. */
+    void PrepareProposalFunction();
 
     struct RValueHistory {
         unsigned long long samples = 0;
