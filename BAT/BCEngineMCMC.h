@@ -1712,6 +1712,10 @@ public:
 
     /**
      * Generate a new point using the Metropolis algorithm for all chains.
+     * For manual stepping after MCMCInitialize(), it first sets up what the proposal
+     * kind in use lacks: MCMCInitialize() sets scale factors for one kind only, and
+     * SetProposeMultivariate() or SetPrecision() may switch the kind afterwards. Joint
+     * proposals then start from the prior covariance, as at the start of a prerun.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
 
@@ -2459,6 +2463,12 @@ protected:
     ProposalCacheSettings fProposalCache;
     void InitializeFromProposalFunction();
     void InitializeProposalCovariances();
+    /** Scale factors as at MCMC initialization: one covariance multiplier per chain for
+     * joint proposals, else one relative step width per parameter. */
+    void InitializeProposalScaleFactors(bool joint);
+    /** Before a sweep: set up what the proposal kind used now lacks (manual stepping, or
+     * a switch of kind after initialization); throws if the chain count changed. */
+    void PrepareProposalFunction();
 
     struct RValueHistory {
         unsigned long long samples = 0;

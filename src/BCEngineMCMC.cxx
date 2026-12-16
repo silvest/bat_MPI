@@ -95,6 +95,7 @@ BCEngineMCMC::BCEngineMCMC(const std::string& name)
       fRescaleHistogramRangesAfterPreRun(false),
       fHistogramRescalePadding(0.1)
 {
+    fMCMCCurrentIteration = -1; // no sweep yet, as after ResetResults()
     SetName(name);
     SetPrecision(BCEngineMCMC::kMedium);
     SetRandomSeed(0);
@@ -134,6 +135,7 @@ BCEngineMCMC::BCEngineMCMC(const std::string& filename, const std::string& name,
       fRescaleHistogramRangesAfterPreRun(false),
       fHistogramRescalePadding(0.1)
 {
+    fMCMCCurrentIteration = -1; // no sweep yet, as after ResetResults()
     SetName(name);
     SetPrecision(BCEngineMCMC::kMedium);
     SetRandomSeed(0);
@@ -2333,6 +2335,7 @@ bool BCEngineMCMC::GetChosenNewPointMetropolis()
 bool BCEngineMCMC::GetNewPointMetropolis()
 {
     bool return_value = true;
+    PrepareProposalFunction();
 
     if (!UseMultivariateProposal()) {
         /* run over parameters one at a time */
@@ -3240,49 +3243,9 @@ void BCEngineMCMC::ResetResults()
 }
 
 // --------------------------------------------------------
-void BCEngineMCMC::MCMCInitialize()
+void BCEngineMCMC::InitializeProposalScaleFactors(bool joint)
 {
-    if (fMCMCNChains == 0 || (!fPT.temperatures.empty() &&
-        fMCMCNChains % fPT.temperatures.size() != 0))
-        throw std::invalid_argument("MCMC: chain count must be a positive multiple of the temperature count");
-    ResetReplicaExchangeStatistics();
-    ResetPreRunStatus();
-    ClearRValueHistory();
-    InitializeIntervalJumps();
-    InitializeGapFill();
-    fProposalCache.loaded = false;
-    fProposalCache.optimized_ladder = false;
-    fProposalCache.prior_factorized_updates = 0;
-    fProposalCache.prior_joint_updates = 0;
-    // reset phase
-    fMCMCPhase = BCEngineMCMC::kUnsetPhase;
-
-    // reset convergence
-    fMCMCNIterationsConvergenceGlobal = -1;
-
-    // reset statistics counters
-    fMCMCStatistics.assign(fMCMCNChains, BCEngineMCMC::Statistics(GetNParameters(), GetNObservables()));
-    fMCMCStatistics_AllChains.Init(GetNParameters(), GetNObservables());
-    fMCMCProposalStatistics.clear();
-
-    // reset states holder
-    fMCMCStates.assign(fMCMCNChains, ChainState(GetNObservables()));
-
-    // rest r value holders
-    fMCMCRValueParameters.assign(GetNParameters(), std::numeric_limits<double>::infinity());
-
-    // clear info about local modes
-    fLocalModes.clear();
-
-    // clear number of multivariate proposal function covariance updates performed
-    fMultivariateCovarianceUpdates = 0;
-
-    SyncThreadStorage();
-
-    CreateHistograms(false);
-
-    // set scale factors
-    if (fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized == 0) {
+    if (joint) {
         // if multivariate
 
         // if only one scale factor is set, use for all chains
@@ -3328,6 +3291,98 @@ void BCEngineMCMC::MCMCInitialize()
                 for (unsigned c = 0; c < GetNChains(); ++c)
                     fMCMCProposalFunctionScaleFactor[c][i] = 0;
     }
+}
+
+// --------------------------------------------------------
+void BCEngineMCMC::PrepareProposalFunction()
+{
+    // Metropolis() and its prerun set up the proposal they use. Manual stepping
+    // (MCMCInitialize(), then GetNewPointMetropolis()) has only the scale factors that
+    // MCMCInitialize() sets for one kind, and SetProposeMultivariate() or SetPrecision()
+    // may switch the kind after initialization. Set up what the kind used now lacks.
+    const unsigned n = fMCMCNChains, I = GetNFreeParameters();
+    if (fMCMCStates.size() != n || fMCMCStatistics.size() != n)
+        throw std::runtime_error("BCEngineMCMC::GetNewPointMetropolis: the number of chains changed after MCMC "
+                                 "initialization; initialize again");
+    if (UseMultivariateProposal()) {
+        const auto square = [I](const TMatrixTBase<double>& m)
+        { return m.GetNrows() == static_cast<int>(I) && m.GetNcols() == static_cast<int>(I); };
+        bool ready = fMultivariateProposalFunctionCholeskyDecomposition.size() == n;
+        for (unsigned c = 0; ready && c < n; ++c)
+            ready = square(fMultivariateProposalFunctionCholeskyDecomposition[c]);
+        if (ready)
+            return;
+        bool covariance = fMultivariateProposalFunctionCovariance.size() == n;
+        for (unsigned c = 0; covariance && c < n; ++c)
+            covariance = square(fMultivariateProposalFunctionCovariance[c]);
+        if (covariance) { // as Metropolis() does
+            CalculateCholeskyDecompositions();
+            return;
+        }
+        // No joint proposal yet: start from the prior covariance, as a prerun does.
+        bool multipliers = fMCMCProposalFunctionScaleFactor.size() == n;
+        for (unsigned c = 0; multipliers && c < n; ++c)
+            multipliers = fMCMCProposalFunctionScaleFactor[c].size() == 1;
+        if (!multipliers)
+            InitializeProposalScaleFactors(true);
+        InitializeProposalCovariances();
+        BCLog::OutDetail("BCEngineMCMC::GetNewPointMetropolis: joint proposals start from the prior covariance.");
+    } else {
+        bool ready = fMCMCProposalFunctionScaleFactor.size() == n;
+        for (unsigned c = 0; ready && c < n; ++c)
+            ready = fMCMCProposalFunctionScaleFactor[c].size() == GetNParameters();
+        if (!ready)
+            InitializeProposalScaleFactors(false);
+    }
+}
+
+// --------------------------------------------------------
+void BCEngineMCMC::MCMCInitialize()
+{
+    if (fMCMCNChains == 0 || (!fPT.temperatures.empty() &&
+        fMCMCNChains % fPT.temperatures.size() != 0))
+        throw std::invalid_argument("MCMC: chain count must be a positive multiple of the temperature count");
+    ResetReplicaExchangeStatistics();
+    ResetPreRunStatus();
+    ClearRValueHistory();
+    InitializeIntervalJumps();
+    InitializeGapFill();
+    fProposalCache.loaded = false;
+    fProposalCache.optimized_ladder = false;
+    fProposalCache.prior_factorized_updates = 0;
+    fProposalCache.prior_joint_updates = 0;
+    // reset phase
+    fMCMCPhase = BCEngineMCMC::kUnsetPhase;
+    // First sweep, as in the prerun, which sets it again (as do the warmup and the main
+    // run); this keeps manual stepping after MCMCInitialize() well defined.
+    fMCMCCurrentIteration = 0;
+
+    // reset convergence
+    fMCMCNIterationsConvergenceGlobal = -1;
+
+    // reset statistics counters
+    fMCMCStatistics.assign(fMCMCNChains, BCEngineMCMC::Statistics(GetNParameters(), GetNObservables()));
+    fMCMCStatistics_AllChains.Init(GetNParameters(), GetNObservables());
+    fMCMCProposalStatistics.clear();
+
+    // reset states holder
+    fMCMCStates.assign(fMCMCNChains, ChainState(GetNObservables()));
+
+    // rest r value holders
+    fMCMCRValueParameters.assign(GetNParameters(), std::numeric_limits<double>::infinity());
+
+    // clear info about local modes
+    fLocalModes.clear();
+
+    // clear number of multivariate proposal function covariance updates performed
+    fMultivariateCovarianceUpdates = 0;
+
+    SyncThreadStorage();
+
+    CreateHistograms(false);
+
+    // set scale factors
+    InitializeProposalScaleFactors(fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized == 0);
 
     // before we set the initial position and evaluate the likelihood, it's time to let the user initialize the model with #chains etc. fixed
     MCMCUserInitialize();

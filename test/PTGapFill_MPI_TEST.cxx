@@ -355,9 +355,7 @@ static void runConfig()
         unladdered.SetPTGapFill({0., 1.});
         hotter.SetParallelTempering({1., 5.}, 1, 1);
         hotter.SetPTGapFill({0., 1.});
-        // SetPrecision also copies the proposal kind; manual stepping never computes the
-        // Cholesky factors that a switch to joint proposals would need.
-        for (PeakModel* source : {&off, &single, &unladdered, &hotter}) source->SetProposeMultivariate(false);
+        hotter.SetProposeMultivariate(true); // the copy also switches to joint proposals
         m.MCMCInitialize();
         for (unsigned i = 0; i < 3; ++i) m.GetNewPointMetropolis();
         check(inGap(m.GetChainState(1).parameters[0]), "the hot replica left the gap: the test needs it inside");
@@ -367,7 +365,8 @@ static void runConfig()
         check(refuses([&] { m.SetPrecision(unladdered); }), "SetPrecision accepted a source without a ladder");
         check(snapshot(m) == before, "a refused SetPrecision changed the sampler");
         m.SetPrecision(hotter);
-        check(m.GetTemperatures() == std::vector<double>({1., 5.}), "SetPrecision did not copy the temperatures");
+        check(m.GetTemperatures() == std::vector<double>({1., 5.}) && m.GetProposeMultivariate(),
+              "SetPrecision did not copy the temperatures and the proposal kind");
         for (unsigned i = 0; i < 300; ++i) {
             m.GetNewPointMetropolis();
             m.checkStates();
@@ -376,6 +375,35 @@ static void runConfig()
         m.ResetResults();
         m.SetPrecision(off);
         check(!m.GetPTGapFill(), "SetPrecision refused new settings after ResetResults()");
+    }
+    {
+        // Manual stepping with either proposal kind, and with a switch of kind after
+        // MCMCInitialize(), which sets scale factors for one kind only: GetNewPointMetropolis()
+        // sets up what the kind in use lacks (joint proposals start from the prior covariance).
+        for (const std::string kind : {"joint", "factorized to joint", "joint to factorized"}) {
+            GapModel m;
+            m.SetNChains(2);
+            m.SetRandomSeed(7);
+            m.SetProposeMultivariate(kind != "factorized to joint");
+            startNegative(m);
+            m.MCMCInitialize();
+            for (unsigned i = 0; i < 5; ++i) m.GetNewPointMetropolis();
+            if (kind != "joint") m.SetProposeMultivariate(kind == "factorized to joint");
+            const std::vector<double> start0 = m.GetChainState(0).parameters, start1 = m.GetChainState(1).parameters;
+            // An untuned joint proposal rarely lands in the narrow y valley: take enough steps.
+            for (unsigned i = 0; i < 2000; ++i) m.GetNewPointMetropolis();
+            for (unsigned c = 0; c < m.GetNChains(); ++c) {
+                const std::vector<double>& x = m.GetChainState(c).parameters;
+                check(std::isfinite(m.GetChainState(c).log_probability) && !inGap(x[0]) && !inGap(x[2]),
+                      "manual stepping (" + kind + ") left the support");
+            }
+            check(m.GetChainState(0).parameters != start0 || m.GetChainState(1).parameters != start1,
+                  "manual stepping (" + kind + ") did not move");
+            // The chain count is fixed at initialization.
+            m.SetNChains(4);
+            check(throws<std::runtime_error>([&] { m.GetNewPointMetropolis(); }),
+                  "manual stepping accepted a chain count changed after initialization");
+        }
     }
     {
         // Off by default, and switching it off again restores the original chains exactly.
