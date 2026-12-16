@@ -1868,9 +1868,14 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
     if (filename.empty() || fMCMCPhase == kUnsetPhase ||
         fMCMCStates.size() != GetNChains() || fMCMCProposalFunctionScaleFactor.size() != GetNChains())
         throw std::logic_error("SaveProposalFunction requires an initialized, tuned proposal");
-    if (fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized > 0 &&
-        fMCMCCurrentIteration >= 0 && fMCMCCurrentIteration < fMCMCNIterationsPreRunFactorized)
+    // During a prerun's factorized phase the joint proposal is not trained yet. The sweep
+    // counter alone cannot tell: main-run and fixed-kernel sweeps (also manual ones after
+    // a run, which count from zero again) always use the joint kernel.
+    if (fMCMCProposeMultivariate && fMCMCCurrentIteration >= 0 && !UseMultivariateProposal())
         throw std::logic_error("Cannot save multivariate proposal before completing factorized warm-up");
+    if (!fMCMCProposeMultivariate && fMCMCProposalScaleFactorsJoint)
+        throw std::logic_error("SaveProposalFunction: the scale factors are joint-proposal multipliers, but factorized "
+                               "proposals are selected; take a step with them before saving");
     const unsigned n = GetNParameters(), d = GetNFreeParameters();
     ValidateProposalParameterNames(GetParameters(), filename);
     for (unsigned c = 0; c < GetNChains(); ++c) {
@@ -3325,31 +3330,42 @@ void BCEngineMCMC::PrepareProposalFunction()
         bool ready = fMultivariateProposalFunctionCholeskyDecomposition.size() == n;
         for (unsigned c = 0; ready && c < n; ++c)
             ready = square(fMultivariateProposalFunctionCholeskyDecomposition[c]);
-        if (ready)
-            return;
-        bool covariance = fMultivariateProposalFunctionCovariance.size() == n;
-        for (unsigned c = 0; covariance && c < n; ++c)
-            covariance = square(fMultivariateProposalFunctionCovariance[c]);
-        if (covariance) { // as Metropolis() does
-            CalculateCholeskyDecompositions();
-            return;
+        if (!ready) {
+            bool covariance = fMultivariateProposalFunctionCovariance.size() == n;
+            for (unsigned c = 0; covariance && c < n; ++c)
+                covariance = square(fMultivariateProposalFunctionCovariance[c]);
+            if (covariance) // as Metropolis() does
+                CalculateCholeskyDecompositions();
+            else {
+                // No joint proposal yet: start from the prior covariance, as a prerun does.
+                // Scale factors set up for factorized moves are step widths, zero for a
+                // fixed parameter, and the initial scale factors were applied to them:
+                // take the default multiplier.
+                bool multipliers = fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
+                for (unsigned c = 0; multipliers && c < n; ++c)
+                    multipliers = !fMCMCProposalFunctionScaleFactor[c].empty();
+                if (!multipliers)
+                    InitializeProposalScaleFactors(true, false);
+                InitializeProposalCovariances();
+                BCLog::OutDetail("BCEngineMCMC::GetNewPointMetropolis: joint proposals start from the prior covariance.");
+            }
         }
-        // No joint proposal yet: start from the prior covariance, as a prerun does. Scale
-        // factors set up for factorized moves are step widths, zero for a fixed parameter,
-        // and the initial scale factors were applied to them: take the default multiplier.
-        bool multipliers = fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
-        for (unsigned c = 0; multipliers && c < n; ++c)
-            multipliers = !fMCMCProposalFunctionScaleFactor[c].empty();
-        if (!multipliers)
-            InitializeProposalScaleFactors(true, false);
-        InitializeProposalCovariances();
-        BCLog::OutDetail("BCEngineMCMC::GetNewPointMetropolis: joint proposals start from the prior covariance.");
+        // From the first joint sweep on, each chain's first scale factor is its covariance
+        // multiplier, also after a factorized-first prerun, whose vectors keep their other
+        // per-parameter entries: factorized moves after a switch must not take them for
+        // step widths.
+        fMCMCProposalScaleFactorsJoint = true;
     } else {
         bool ready = !fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
         for (unsigned c = 0; ready && c < n; ++c)
             ready = fMCMCProposalFunctionScaleFactor[c].size() == GetNParameters();
-        if (!ready) // after a joint set-up: widths from the priors
+        if (!ready) { // after joint sweeps: widths from the priors
             InitializeProposalScaleFactors(false, false);
+            // The joint covariance and transform belong to the multipliers just replaced:
+            // drop them, so that a switch back starts the joint proposal over consistently.
+            fMultivariateProposalFunctionCovariance.clear();
+            fMultivariateProposalFunctionCholeskyDecomposition.clear();
+        }
     }
 }
 

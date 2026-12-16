@@ -627,7 +627,9 @@ public:
     /** Last diagnostic R per parameter, with NaN for fixed parameters.
      * Returns an empty vector before a diagnostic snapshot is available. */
     std::vector<double> GetPreRunRValueHistory() const;
-    /** Save the current proposal and replica positions immediately. */
+    /** Save the current proposal and replica positions immediately. Throws
+     * std::logic_error if the scale factors are joint multipliers while factorized
+     * proposals are selected: after such a switch, take a step before saving. */
     void SaveProposalFunction(const std::string& filename) const;
     bool GetProposalFunctionLoaded() const { return fProposalCache.loaded; }
 
@@ -1720,7 +1722,8 @@ public:
      * SetProposeMultivariate() or SetPrecision() may switch the kind afterwards. Joint
      * proposals then start from the prior covariance, as at the start of a prerun, with
      * the default multiplier 2.38^2 / (free parameters) after a switch; factorized moves
-     * after a switch start from widths derived from the priors.
+     * after a switch start from widths derived from the priors, and drop the joint
+     * covariance and transform, so that switching back starts the joint proposal over.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
 
@@ -2097,9 +2100,10 @@ protected:
      * First index is for the chain,
      * second index is for the parameters (if not using Multivariate proposal function). */
     std::vector<std::vector<double> > fMCMCProposalFunctionScaleFactor;
-    /** Whether the scale factors were set up for joint proposals (a covariance multiplier
-     * in each chain's first entry) rather than factorized ones (one relative step width
-     * per parameter). Their length alone cannot tell: the factorized-first pre-run keeps
+    /** Whether the scale factors hold joint-proposal multipliers (a covariance multiplier
+     * in each chain's first entry) rather than factorized step widths (one relative width
+     * per parameter). Set where the scale factors are initialized, and from the first
+     * joint sweep on. Their length alone cannot tell: the factorized-first pre-run keeps
      * per-parameter vectors for its joint phase, and a single parameter gives length 1. */
     bool fMCMCProposalScaleFactorsJoint = false;
 

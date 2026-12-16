@@ -447,6 +447,60 @@ static void runConfig()
         }
     }
     {
+        // Joint proposals after Metropolis(), without and with a factorized-first prerun,
+        // switched to factorized and back during manual stepping. The scale factors must
+        // match the proposal in use (default widths, then default multipliers: the old
+        // joint transform is dropped with the multipliers), and every saved proposal must
+        // load into a fresh engine. Saving right after a switch to factorized proposals,
+        // before a step, is refused: the scale factors are still joint multipliers.
+        const std::string file = "pt_gap_fill_test_config_switch_proposal.txt";
+        const auto loads = [&file](bool joint) {
+            FlatModel f;
+            f.SetNChains(2);
+            f.SetRandomSeed(3);
+            f.SetProposeMultivariate(joint);
+            f.SetProposalFunctionDof(0.);
+            f.LoadProposalFunction(file, 10);
+            f.SetNIterationsRun(10);
+            try { f.MarginalizeAll(BCIntegrate::kMargMetropolis); }
+            catch (const std::exception&) { return false; }
+            return f.GetProposalFunctionLoaded();
+        };
+        for (const unsigned factorized : {0u, 20u}) {
+            FlatModel m;
+            m.SetNChains(2);
+            m.SetRandomSeed(1240 + factorized);
+            m.SetProposeMultivariate(true);
+            m.SetProposalFunctionDof(0.);
+            m.SetNIterationsPreRunFactorized(factorized);
+            m.SetNIterationsPreRunMin(100);
+            m.SetNIterationsPreRunMax(200);
+            m.SetNIterationsPreRunCheck(50);
+            m.SetNIterationsRun(50);
+            m.SetInitialPositions(std::vector<std::vector<double> >(2, {0., -1.}));
+            m.MarginalizeAll(BCIntegrate::kMargMetropolis);
+            m.SaveProposalFunction(file);
+            check(loads(true), "a joint proposal saved after Metropolis() did not load");
+            m.SetProposeMultivariate(false);
+            check(throws<std::logic_error>([&m, &file] { m.SaveProposalFunction(file); }),
+                  "joint multipliers were saved as factorized widths");
+            m.GetNewPointMetropolis();
+            for (const std::vector<double>& scales : m.GetScaleFactors())
+                check(scales.size() == 2 && scales[0] == 0. && scales[1] > 0.,
+                      "factorized widths after joint sweeps are not the defaults");
+            m.SaveProposalFunction(file);
+            check(loads(false), "a factorized proposal saved after a switch did not load");
+            m.SetProposeMultivariate(true);
+            m.GetNewPointMetropolis();
+            for (const std::vector<double>& scales : m.GetScaleFactors())
+                check(scales.size() == 1 && scales[0] == 2.38 * 2.38,
+                      "joint multipliers after a switch back are not the defaults");
+            m.SaveProposalFunction(file);
+            check(loads(true), "a joint proposal saved after switching back did not load");
+        }
+        std::remove(file.c_str());
+    }
+    {
         // A fresh MCMCInitialize() after ResetResults() must not reuse the previous run's
         // joint proposal: a reset engine samples exactly as a fresh one. The first run's
         // proposal has a tiny multiplier; the second run's settings differ in it and in
