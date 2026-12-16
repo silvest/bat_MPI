@@ -528,6 +528,11 @@ static void runConfig()
                 m.SaveProposalFunction(file);
                 const std::vector<unsigned long long> trained = savedUpdates(file);
                 check(trained[0] > 0 && (!smooth || trained[2] > 0), "the run saved no adaptation history to discard");
+                // The warmup's report: a fresh run saves exactly its updates, and switches,
+                // which start proposals over, leave the report alone.
+                const BCEngineMCMC::PreRunStatus report = m.GetPreRunStatus();
+                check(trained[1] == report.factorized_scale_updates && trained[2] == report.joint_scale_updates,
+                      "the saved smooth-scale counts differ from the warmup's updates");
                 check(loads(true, smooth, false) && loads(true, smooth, true),
                       "a joint proposal saved after Metropolis() did not load or resume");
                 m.SetProposeMultivariate(false);
@@ -550,6 +555,9 @@ static void runConfig()
                 check(savedUpdates(file) == none, "the new joint proposal kept the old one's adaptation counts");
                 check(loads(true, smooth, false) && loads(true, smooth, true),
                       "a joint proposal saved after switching back did not load or resume");
+                check(m.GetPreRunStatus().factorized_scale_updates == report.factorized_scale_updates &&
+                      m.GetPreRunStatus().joint_scale_updates == report.joint_scale_updates,
+                      "a proposal switch changed the warmup's reported updates");
             }
         {
             // The other way: a factorized run with smooth adaptation, switched to joint
@@ -567,7 +575,9 @@ static void runConfig()
             m.SetInitialPositions(std::vector<std::vector<double> >(2, {0., -1.}));
             m.MarginalizeAll(BCIntegrate::kMargMetropolis);
             m.SaveProposalFunction(file);
-            check(savedUpdates(file)[1] > 0, "the factorized run saved no adaptation history to discard");
+            const BCEngineMCMC::PreRunStatus report = m.GetPreRunStatus();
+            check(savedUpdates(file)[1] > 0 && savedUpdates(file)[1] == report.factorized_scale_updates,
+                  "the factorized run did not save its updates");
             m.SetProposeMultivariate(true);
             m.GetNewPointMetropolis();
             for (const std::vector<double>& scales : m.GetScaleFactors())
@@ -577,6 +587,8 @@ static void runConfig()
             check(savedUpdates(file) == none, "the new joint proposal kept the factorized proposal's adaptation counts");
             check(loads(true, true, false) && loads(true, true, true),
                   "a joint proposal saved after a factorized run did not load or resume");
+            check(m.GetPreRunStatus().factorized_scale_updates == report.factorized_scale_updates,
+                  "a proposal switch changed the warmup's reported updates");
         }
         std::remove(file.c_str());
     }

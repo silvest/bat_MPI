@@ -1725,7 +1725,8 @@ public:
      * after a switch start from widths derived from the priors, and drop the joint
      * covariance and transform, so that switching back starts the joint proposal over.
      * A proposal started over has no adaptation history: its update counts, including
-     * those of a loaded proposal, are reset. After a completed prerun, steps use the
+     * those of a loaded proposal, are reset (GetPreRunStatus() still reports the updates
+     * the warmup made). After a completed prerun, steps use the
      * trained joint proposal, if joint proposals are selected.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
@@ -2480,6 +2481,13 @@ protected:
         unsigned long long prior_factorized_updates = 0, prior_joint_updates = 0;
         ProposalCacheSettings() : warmup(1000), loaded(false), optimized_ladder(false) {}
     };
+    /** Smooth-scale updates of the proposal in use, made in this run. With the loaded
+     * proposal's prior counts they set the gain of further updates, and they are saved with
+     * the proposal. The warmup status counts every update of the run instead: the two
+     * differ once a manual switch of proposal kind starts a proposal over. */
+    struct ProposalScaleUpdates {
+        unsigned long long factorized = 0, joint = 0;
+    } fProposalScaleUpdates;
     ProposalCacheSettings fProposalCache;
     void InitializeFromProposalFunction();
     void InitializeProposalCovariances();
@@ -2489,7 +2497,8 @@ protected:
      * proposal kind after initialization: they were applied to the other kind. */
     void InitializeProposalScaleFactors(bool joint, bool use_initial = true);
     /** Forget the adaptation of a proposal being replaced: covariance and smooth-scale
-     * update counts, also those inherited from a loaded proposal. */
+     * update counts, also those inherited from a loaded proposal. The warmup status keeps
+     * its counts, a report of the updates made. */
     void ResetProposalAdaptationHistory();
     /** Before a sweep: set up what the proposal kind used now lacks (manual stepping, or
      * a switch of kind after initialization); throws if the chain count changed. */

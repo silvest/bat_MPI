@@ -225,6 +225,7 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fGapFill.phases.clear();
     fGapFill.active = false;
     fProposalCache = other.fProposalCache;
+    fProposalScaleUpdates = other.fProposalScaleUpdates;
     fRValueHistory = other.fRValueHistory;
     fRValueHistoryBase = other.fRValueHistoryBase;
     fWarmup = other.fWarmup;
@@ -269,6 +270,7 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
     fGapFill.phases.clear();
     fGapFill.active = false;
         fProposalCache = other.fProposalCache;
+        fProposalScaleUpdates = other.fProposalScaleUpdates;
         fRValueHistory = other.fRValueHistory;
         fRValueHistoryBase = other.fRValueHistoryBase;
         fWarmup = other.fWarmup;
@@ -1897,8 +1899,8 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
         out.exceptions(std::ios::failbit | std::ios::badbit);
         out << std::setprecision(std::numeric_limits<double>::max_digits10);
         const bool optimized = fProposalCache.optimized_ladder;
-        const auto factorized_updates = fProposalCache.prior_factorized_updates + fWarmup.status.factorized_scale_updates;
-        const auto joint_updates = fProposalCache.prior_joint_updates + fWarmup.status.joint_scale_updates;
+        const auto factorized_updates = fProposalCache.prior_factorized_updates + fProposalScaleUpdates.factorized;
+        const auto joint_updates = fProposalCache.prior_joint_updates + fProposalScaleUpdates.joint;
         const unsigned version = fRValueHistory.samples ? 4 :
             ((factorized_updates || joint_updates) ? 3 : (optimized ? 2 : 1));
         out << "BAT_MPI_PROPOSAL " << version << '\n' << n << ' ' << d << ' ' << GetNChains() << ' '
@@ -3381,10 +3383,10 @@ void BCEngineMCMC::PrepareProposalFunction()
 void BCEngineMCMC::ResetProposalAdaptationHistory()
 {
     // A saved proposal carries these counts, which set the gain of resumed adaptation;
-    // the loader rejects a factorized proposal with joint updates.
+    // the loader rejects a factorized proposal with joint updates. The warmup status keeps
+    // its own counts: they report the updates made.
     fMultivariateCovarianceUpdates = 0;
-    fWarmup.status.factorized_scale_updates = 0;
-    fWarmup.status.joint_scale_updates = 0;
+    fProposalScaleUpdates = ProposalScaleUpdates();
     fProposalCache.prior_factorized_updates = 0;
     fProposalCache.prior_joint_updates = 0;
 }
@@ -3404,6 +3406,7 @@ void BCEngineMCMC::MCMCInitialize()
     fProposalCache.optimized_ladder = false;
     fProposalCache.prior_factorized_updates = 0;
     fProposalCache.prior_joint_updates = 0;
+    fProposalScaleUpdates = ProposalScaleUpdates();
     // reset phase
     fMCMCPhase = BCEngineMCMC::kUnsetPhase;
     // First sweep, as in the prerun, which sets it again (as do the warmup and the main
