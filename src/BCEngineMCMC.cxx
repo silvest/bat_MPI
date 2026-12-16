@@ -484,18 +484,31 @@ void BCEngineMCMC::SetPrecision(BCEngineMCMC::Precision precision)
 void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
 {
     // Gap filling: find the parameters that the copied names fill in this engine before
-    // changing anything, so that an invalid name leaves the engine as it was. Once
-    // sampling has started, Metropolis() continues from the current states and their
-    // cached log priors, which belong to the current gap-filling targets: a state inside
-    // a gap that the new settings do not fill could even swap into a cold chain.
+    // changing anything, so that an invalid name leaves the engine as it was. Once MCMC
+    // initialization has filled the states (Metropolis(), or MCMCInitialize() followed by
+    // manual GetNewPointMetropolis() calls, which leave the phase unset), sampling
+    // continues from them and their cached log priors, which belong to the current
+    // gap-filling targets: a state inside a gap that the new settings do not fill could
+    // even swap into a cold chain. ResetResults() clears the states.
     std::vector<unsigned> gap_parameters;
     std::vector<std::vector<std::pair<double, double> > > gap_intervals;
     if (!other.fGapFill.weights.empty() && GetNParameters())
         FindGapFillParameters(other.fGapFill.names, gap_parameters, gap_intervals);
-    if (fMCMCPhase != kUnsetPhase && (other.fGapFill.weights != fGapFill.weights ||
-        gap_parameters != fGapFill.parameters || gap_intervals != fGapFill.intervals))
-        throw std::logic_error("SetPrecision: cannot change the gap-filling settings of an engine that has "
-                               "started sampling; copy them before MCMC initialization");
+    if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty()) {
+        if (other.fGapFill.weights != fGapFill.weights || gap_parameters != fGapFill.parameters ||
+            gap_intervals != fGapFill.intervals)
+            throw std::logic_error("SetPrecision: cannot change the gap-filling settings of an engine that has "
+                                   "started sampling; copy them before MCMC initialization");
+        // The weights belong to temperature indices and the cached log priors to replica
+        // slots: the copied ladder must keep every slot at its temperature index (same
+        // number of temperatures and of replicas), else a hot state inside a gap could
+        // land in a cold slot. The temperatures themselves may change, as tuning does.
+        // The weight count of `other` is otherwise checked only at its own initialization.
+        if (!fGapFill.weights.empty() && (other.fMCMCNChains != fMCMCNChains ||
+                                          other.fPT.temperatures.size() != fPT.temperatures.size()))
+            throw std::logic_error("SetPrecision: cannot change the number of temperatures or replicas of an "
+                                   "engine that samples with gap filling; copy them before MCMC initialization");
+    }
     SetNChains(other.fMCMCNChains);
     fPT = other.fPT;
     fPTTuning = other.fPTTuning;

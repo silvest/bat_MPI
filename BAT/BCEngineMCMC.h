@@ -490,8 +490,8 @@ public:
      * Empty weights disable the feature (default): no evaluations, random numbers or
      * files change. Configure before MCMC initialization; the parameters
      * are checked here when they exist, and again at MCMC initialization.
-     * SetPrecision() copies these settings, but refuses to change them on an engine
-     * that has started sampling. */
+     * SetPrecision() copies these settings, but refuses to change them, or the number
+     * of temperatures and replicas, on an engine that has started sampling. */
     void SetPTGapFill(const std::vector<double>& weights,
                       const std::vector<std::string>& parameters = std::vector<std::string>());
     bool GetPTGapFill() const { return !fGapFill.weights.empty(); }
@@ -1353,10 +1353,12 @@ public:
      * Copy precision for the MCMC run from other model. Interval-jump and gap-filling
      * settings are copied, but the eligible parameters are found again from this model's
      * own parameters (which throws std::invalid_argument for an unsupported layout).
-     * Gap filling changes the hot targets, and an engine that has started sampling keeps
-     * its states and cached densities: there a different gap-filling configuration
-     * (weights or filled parameters) throws std::logic_error. Both checks run before
-     * anything is changed. */
+     * Gap filling changes the hot targets, and an engine whose states MCMC initialization
+     * has filled (also by MCMCInitialize() alone, for manual stepping) keeps its states and
+     * cached densities until ResetResults(): there a different gap-filling configuration
+     * (weights or filled parameters) throws std::logic_error, and so does, with gap
+     * filling on, a different number of temperatures or replicas (the temperatures
+     * themselves may change). These checks run before anything is changed. */
     void SetPrecision(const BCEngineMCMC& other);
 
     /**

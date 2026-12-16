@@ -176,6 +176,57 @@ static void startNegative(GapModel& m)
     m.SetInitialPositions(std::vector<std::vector<double> >(m.GetNChains(), {-1., -2., -1.}));
 }
 
+// x has the sign-gap prior and log L = -x^2 / (2 0.05^2), peaked inside the gap: replicas
+// with gap weight > 0 stay inside it (leaving it costs L^(1/T) ~ e^-25 at T = 2), and the
+// cold chains sit next to its edges.
+class PeakModel : public BCModel {
+public:
+    PeakModel() : BCModel("gap_fill_peak_test") {
+        AddParameter("x", -1.5, 1.5);
+        GetParameter(0).SetPrior(std::make_shared<BCDisjointFlatPrior>(signGap));
+    }
+    double LogLikelihood(const std::vector<double>& p) override { return -0.5 * std::pow(p[0] / s, 2); }
+    void MCMCUserIterationInterface() override { checkStates(); }
+    // Cold replicas outside the gap, and cached priors log p(fold(x)) + n(x) log w_t.
+    void checkStates() {
+        const std::vector<double>& w = GetPTGapFillWeights();
+        for (unsigned c = 0; c < GetNChains(); ++c) {
+            const ChainState& state = GetChainState(c);
+            const unsigned t = c / GetNColdChains();
+            check(t > 0 || !inGap(state.parameters[0]), "a cold replica entered the gap");
+            std::vector<double> folded;
+            const unsigned k = CountGapCoordinates(state.parameters, &folded);
+            const double prior = LogAPrioriProbability(folded) + (k ? k * std::log(w.at(t)) : 0.);
+            check(std::abs(state.log_prior - prior) < 1e-9, "cached log prior is not log p(fold(x)) + n log w");
+        }
+    }
+};
+
+// What a refused SetPrecision must leave alone: states, cached densities, ladder, replica
+// identities and settings.
+static std::vector<std::vector<double> > snapshot(const BCEngineMCMC& m)
+{
+    std::vector<std::vector<double> > s;
+    for (unsigned c = 0; c < m.GetNChains(); ++c) {
+        const BCEngineMCMC::ChainState& state = m.GetChainState(c);
+        std::vector<double> v = state.parameters;
+        v.insert(v.end(), {state.log_prior, state.log_likelihood, state.log_probability});
+        s.push_back(v);
+    }
+    s.push_back(m.GetTemperatures());
+    s.push_back(m.GetPTGapFillWeights());
+    s.push_back(std::vector<double>(m.GetReplicaIDs().begin(), m.GetReplicaIDs().end()));
+    s.push_back({double(m.GetNChains()), double(m.GetNIterationsRun()), double(m.GetPTGapFillParameters().size())});
+    return s;
+}
+
+// SetPrecision's refusal for a running engine: std::logic_error, not a rejected setting.
+template <class F> static bool refuses(F f)
+{
+    try { f(); } catch (const std::invalid_argument&) { return false; } catch (const std::logic_error&) { return true; }
+    return false;
+}
+
 static void runConfig()
 {
     {
@@ -265,23 +316,66 @@ static void runConfig()
         configure(same, 1237, false);
         same.SetPTGapFill(weights, {"x"});
         same.SetNIterationsRun(300);
-        check(throws<std::logic_error>([&] { destination.SetPrecision(off); }),
+        const std::vector<std::vector<double> > before = snapshot(destination);
+        check(refuses([&] { destination.SetPrecision(off); }),
               "SetPrecision switched gap filling off on a running engine");
-        check(throws<std::logic_error>([&] { destination.SetPrecision(other); }),
+        check(refuses([&] { destination.SetPrecision(other); }),
               "SetPrecision changed the filled parameters of a running engine");
-        check(destination.GetPTGapFillWeights() == weights && destination.GetPTGapFillParameters() == std::vector<unsigned>({0})
-              && destination.GetNIterationsRun() == 200, "a refused SetPrecision changed the engine");
+        check(snapshot(destination) == before && destination.GetNIterationsRun() == 200,
+              "a refused SetPrecision changed the engine");
         destination.SetPrecision(same);
         check(destination.GetNIterationsRun() == 300, "SetPrecision with unchanged gap filling was not applied");
-        const unsigned long long before = destination.samples;
+        const unsigned long long samples = destination.samples;
         destination.Metropolis();
-        check(destination.samples == before + 300, "the continued run did not sample");
+        check(destination.samples == samples + 300, "the continued run did not sample");
         // An engine that has not started yet takes any valid settings.
         GapModel fresh;
         configure(fresh, 1238, false);
         fresh.SetPTGapFill(weights, {"x"});
         fresh.SetPrecision(off);
         check(!fresh.GetPTGapFill(), "SetPrecision did not switch gap filling off before initialization");
+    }
+    {
+        // Manual stepping: MCMCInitialize() fills the states but leaves the phase unset, and
+        // GetNewPointMetropolis() keeps it so. With a hot replica inside the gap, SetPrecision
+        // must refuse to switch gap filling off, and to change the ladder layout while the
+        // weights match: a single temperature (the hot slot would become cold) or no ladder
+        // at all. A refused copy leaves the sampler unchanged; a copy that only changes the
+        // temperatures is applied, and stepping on keeps the cold chain exact.
+        PeakModel m, off, single, unladdered, hotter;
+        m.SetRandomSeed(1240);
+        m.SetProposeMultivariate(false);
+        m.SetParallelTempering({1., 3.}, 1, 1);
+        m.SetPTGapFill({0., 1.});
+        m.SetInitialPositions(std::vector<std::vector<double> >({{-1.}, {0.}}));
+        off.SetParallelTempering({1., 3.}, 1, 1);
+        single.SetParallelTempering({1.}, 2, 1);
+        single.SetPTGapFill({0., 1.});
+        unladdered.SetNChains(2);
+        unladdered.SetPTGapFill({0., 1.});
+        hotter.SetParallelTempering({1., 5.}, 1, 1);
+        hotter.SetPTGapFill({0., 1.});
+        // SetPrecision also copies the proposal kind; manual stepping never computes the
+        // Cholesky factors that a switch to joint proposals would need.
+        for (PeakModel* source : {&off, &single, &unladdered, &hotter}) source->SetProposeMultivariate(false);
+        m.MCMCInitialize();
+        for (unsigned i = 0; i < 3; ++i) m.GetNewPointMetropolis();
+        check(inGap(m.GetChainState(1).parameters[0]), "the hot replica left the gap: the test needs it inside");
+        const std::vector<std::vector<double> > before = snapshot(m);
+        check(refuses([&] { m.SetPrecision(off); }), "SetPrecision switched gap filling off during manual stepping");
+        check(refuses([&] { m.SetPrecision(single); }), "SetPrecision accepted a single-temperature ladder");
+        check(refuses([&] { m.SetPrecision(unladdered); }), "SetPrecision accepted a source without a ladder");
+        check(snapshot(m) == before, "a refused SetPrecision changed the sampler");
+        m.SetPrecision(hotter);
+        check(m.GetTemperatures() == std::vector<double>({1., 5.}), "SetPrecision did not copy the temperatures");
+        for (unsigned i = 0; i < 300; ++i) {
+            m.GetNewPointMetropolis();
+            m.checkStates();
+        }
+        // After ResetResults() the states are gone, and any valid settings may be copied.
+        m.ResetResults();
+        m.SetPrecision(off);
+        check(!m.GetPTGapFill(), "SetPrecision refused new settings after ResetResults()");
     }
     {
         // Off by default, and switching it off again restores the original chains exactly.
@@ -312,30 +406,14 @@ public:
     }
 };
 
-// Temperature adaptation estimates the rejection of every neighbouring exchange from
-// the exchange ratio itself. x has the sign-gap prior and log L = -x^2 / (2 0.05^2), so
-// replicas with gap weight > 0 sit inside the gap (leaving it costs L^(1/T) ~ e^-25 at
-// T = 2), and the cold chains next to its edges. An exchange between the cold and the
-// first hot index would move a state with a coordinate inside the gap to weight 0: it
-// is always rejected, although the likelihood alone favours it (by e^25).
-class AdaptModel : public BCModel {
-public:
-    AdaptModel() : BCModel("gap_fill_adapt_test") {
-        AddParameter("x", -1.5, 1.5);
-        GetParameter(0).SetPrior(std::make_shared<BCDisjointFlatPrior>(signGap));
-    }
-    double LogLikelihood(const std::vector<double>& p) override { return -0.5 * std::pow(p[0] / s, 2); }
-    void MCMCUserIterationInterface() override {
-        for (unsigned c = 0; c < GetNColdChains(); ++c)
-            check(!inGap(GetChainState(c).parameters[0]), "a cold replica entered the gap");
-    }
-};
-
 static void runAdapt(unsigned seed)
 {
     const std::string file = "pt_gap_fill_test_adapt_temperatures.csv";
     const unsigned n = 2;
-    AdaptModel m;
+    // An exchange between the cold and the first hot index would move a state with a
+    // coordinate inside the gap to weight 0: it is always rejected, although the
+    // likelihood alone favours it (by e^25).
+    PeakModel m;
     m.SetRandomSeed(seed);
     m.SetProposeMultivariate(false);
     m.SetParallelTempering({1., 2., 4.}, n, 1);
