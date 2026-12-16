@@ -1358,7 +1358,10 @@ public:
      * cached densities until ResetResults(): there a different gap-filling configuration
      * (weights or filled parameters) throws std::logic_error, and so does, with gap
      * filling on, a different number of temperatures or replicas (the temperatures
-     * themselves may change). These checks run before anything is changed. */
+     * themselves may change). These checks run before anything is changed. Of the
+     * parallel-tempering state, the temperatures and the swap interval are copied; the
+     * replica identities and exchange counters stay this engine's own while its states
+     * exist and the ladder layout is unchanged, and are reset for its layout otherwise. */
     void SetPrecision(const BCEngineMCMC& other);
 
     /**
@@ -1715,7 +1718,9 @@ public:
      * For manual stepping after MCMCInitialize(), it first sets up what the proposal
      * kind in use lacks: MCMCInitialize() sets scale factors for one kind only, and
      * SetProposeMultivariate() or SetPrecision() may switch the kind afterwards. Joint
-     * proposals then start from the prior covariance, as at the start of a prerun.
+     * proposals then start from the prior covariance, as at the start of a prerun, with
+     * the default multiplier 2.38^2 / (free parameters) after a switch; factorized moves
+     * after a switch start from widths derived from the priors.
      * @return Whether proposed point was accepted (true) or previous point was kept (false). */
     bool GetNewPointMetropolis();
 
@@ -2092,6 +2097,11 @@ protected:
      * First index is for the chain,
      * second index is for the parameters (if not using Multivariate proposal function). */
     std::vector<std::vector<double> > fMCMCProposalFunctionScaleFactor;
+    /** Whether the scale factors were set up for joint proposals (a covariance multiplier
+     * in each chain's first entry) rather than factorized ones (one relative step width
+     * per parameter). Their length alone cannot tell: the factorized-first pre-run keeps
+     * per-parameter vectors for its joint phase, and a single parameter gives length 1. */
+    bool fMCMCProposalScaleFactorsJoint = false;
 
     /**
      * User-provided initial values of the scale factors of the factorized proposal function. */
@@ -2464,8 +2474,10 @@ protected:
     void InitializeFromProposalFunction();
     void InitializeProposalCovariances();
     /** Scale factors as at MCMC initialization: one covariance multiplier per chain for
-     * joint proposals, else one relative step width per parameter. */
-    void InitializeProposalScaleFactors(bool joint);
+     * joint proposals, else one relative step width per parameter. With use_initial false
+     * the initial scale factors (SetInitialScaleFactors()) are ignored, for a switch of
+     * proposal kind after initialization: they were applied to the other kind. */
+    void InitializeProposalScaleFactors(bool joint, bool use_initial = true);
     /** Before a sweep: set up what the proposal kind used now lacks (manual stepping, or
      * a switch of kind after initialization); throws if the chain count changed. */
     void PrepareProposalFunction();

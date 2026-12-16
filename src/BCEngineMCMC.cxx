@@ -171,6 +171,7 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
       fMCMCScaleFactorLowerLimit(other.fMCMCScaleFactorLowerLimit),
       fMCMCScaleFactorUpperLimit(other.fMCMCScaleFactorUpperLimit),
       fMCMCProposalFunctionScaleFactor(other.fMCMCProposalFunctionScaleFactor),
+      fMCMCProposalScaleFactorsJoint(other.fMCMCProposalScaleFactorsJoint),
       fMCMCInitialScaleFactors(other.fMCMCInitialScaleFactors),
       fMultivariateProposalFunctionCovariance(other.fMultivariateProposalFunctionCovariance),
       fMultivariateProposalFunctionCholeskyDecomposition(other.fMultivariateProposalFunctionCholeskyDecomposition),
@@ -294,6 +295,7 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fMCMCScaleFactorLowerLimit = other.fMCMCScaleFactorLowerLimit;
         fMCMCScaleFactorUpperLimit = other.fMCMCScaleFactorUpperLimit;
         fMCMCProposalFunctionScaleFactor = other.fMCMCProposalFunctionScaleFactor;
+        fMCMCProposalScaleFactorsJoint = other.fMCMCProposalScaleFactorsJoint;
         fMCMCInitialScaleFactors = other.fMCMCInitialScaleFactors;
         fMultivariateProposalFunctionCovariance = other.fMultivariateProposalFunctionCovariance;
         fMultivariateProposalFunctionCholeskyDecomposition = other.fMultivariateProposalFunctionCholeskyDecomposition;
@@ -511,8 +513,17 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
             throw std::logic_error("SetPrecision: cannot change the number of temperatures or replicas of an "
                                    "engine that samples with gap filling; copy them before MCMC initialization");
     }
+    // Parallel tempering: copy the ladder settings. The replica identities, exchange
+    // counters and journeys describe this engine's own replicas: keep them while its
+    // states exist and the layout is unchanged (the other engine's may even be sized for
+    // another ladder, as SetNChains() does not resize them), else size them afresh.
+    const bool keep_exchanges = (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty()) &&
+        other.fMCMCNChains == fMCMCNChains && other.fPT.temperatures.size() == fPT.temperatures.size();
     SetNChains(other.fMCMCNChains);
-    fPT = other.fPT;
+    fPT.temperatures = other.fPT.temperatures;
+    fPT.swap_interval = other.fPT.swap_interval;
+    if (!keep_exchanges)
+        ResetReplicaExchangeStatistics();
     fPTTuning = other.fPTTuning;
     fPTTuning.output.clear();
     fPTReseed = other.fPTReseed;
@@ -1178,6 +1189,7 @@ void BCEngineMCMC::LoadMCMCParameters(TTree& partree)
                 throw std::runtime_error("BCEngineMCMC::LoadMCMCParameters: unset scale or efficiency.");
 
     fMCMCProposalFunctionScaleFactor = scales;
+    fMCMCProposalScaleFactorsJoint = false; // one entry per parameter
 
     // if multivariate proposal, then all parameters have same efficiency in each chain
     // (even fixed ones)
@@ -3243,20 +3255,23 @@ void BCEngineMCMC::ResetResults()
 }
 
 // --------------------------------------------------------
-void BCEngineMCMC::InitializeProposalScaleFactors(bool joint)
+void BCEngineMCMC::InitializeProposalScaleFactors(bool joint, bool use_initial)
 {
+    fMCMCProposalScaleFactorsJoint = joint;
+    const std::vector<double> none;
+    const std::vector<double>& initial = use_initial ? fMCMCInitialScaleFactors : none;
     if (joint) {
         // if multivariate
 
         // if only one scale factor is set, use for all chains
-        if (fMCMCInitialScaleFactors.size() == 1) {
-            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, fMCMCInitialScaleFactors);
+        if (initial.size() == 1) {
+            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, initial);
         }
         // if one scale factor set per chain:
-        else if (fMCMCInitialScaleFactors.size() == fMCMCNChains) {
+        else if (initial.size() == fMCMCNChains) {
             fMCMCProposalFunctionScaleFactor.resize(fMCMCNChains);
             for (unsigned i = 0; i < fMCMCNChains; ++i)
-                fMCMCProposalFunctionScaleFactor[i].assign(1, fMCMCInitialScaleFactors[i]);
+                fMCMCProposalFunctionScaleFactor[i].assign(1, initial[i]);
         }
         // else initialize proposal function scale factors to 2.38^2 / number of dimensions
         else {
@@ -3267,8 +3282,8 @@ void BCEngineMCMC::InitializeProposalScaleFactors(bool joint)
     else {
 
         // if provided by user
-        if (fMCMCInitialScaleFactors.size() == GetNParameters()) {
-            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, fMCMCInitialScaleFactors);
+        if (initial.size() == GetNParameters()) {
+            fMCMCProposalFunctionScaleFactor.assign(fMCMCNChains, initial);
         }
         // else calculate from priors
         else {
@@ -3319,20 +3334,22 @@ void BCEngineMCMC::PrepareProposalFunction()
             CalculateCholeskyDecompositions();
             return;
         }
-        // No joint proposal yet: start from the prior covariance, as a prerun does.
-        bool multipliers = fMCMCProposalFunctionScaleFactor.size() == n;
+        // No joint proposal yet: start from the prior covariance, as a prerun does. Scale
+        // factors set up for factorized moves are step widths, zero for a fixed parameter,
+        // and the initial scale factors were applied to them: take the default multiplier.
+        bool multipliers = fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
         for (unsigned c = 0; multipliers && c < n; ++c)
-            multipliers = fMCMCProposalFunctionScaleFactor[c].size() == 1;
+            multipliers = !fMCMCProposalFunctionScaleFactor[c].empty();
         if (!multipliers)
-            InitializeProposalScaleFactors(true);
+            InitializeProposalScaleFactors(true, false);
         InitializeProposalCovariances();
         BCLog::OutDetail("BCEngineMCMC::GetNewPointMetropolis: joint proposals start from the prior covariance.");
     } else {
-        bool ready = fMCMCProposalFunctionScaleFactor.size() == n;
+        bool ready = !fMCMCProposalScaleFactorsJoint && fMCMCProposalFunctionScaleFactor.size() == n;
         for (unsigned c = 0; ready && c < n; ++c)
             ready = fMCMCProposalFunctionScaleFactor[c].size() == GetNParameters();
-        if (!ready)
-            InitializeProposalScaleFactors(false);
+        if (!ready) // after a joint set-up: widths from the priors
+            InitializeProposalScaleFactors(false, false);
     }
 }
 
@@ -3383,6 +3400,10 @@ void BCEngineMCMC::MCMCInitialize()
 
     // set scale factors
     InitializeProposalScaleFactors(fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized == 0);
+    // A fresh start drops the previous run's joint proposal: the prerun builds a new one,
+    // a loaded proposal cache restores its own, and manual stepping builds one on demand.
+    fMultivariateProposalFunctionCovariance.clear();
+    fMultivariateProposalFunctionCholeskyDecomposition.clear();
 
     // before we set the initial position and evaluate the likelihood, it's time to let the user initialize the model with #chains etc. fixed
     MCMCUserInitialize();

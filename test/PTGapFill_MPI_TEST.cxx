@@ -202,6 +202,19 @@ public:
     }
 };
 
+// a fixed at 0 on [-1, 1] and x with the sign-gap prior; flat likelihood.
+class FlatModel : public BCModel {
+public:
+    FlatModel() : BCModel("gap_fill_flat_test") {
+        AddParameter("a", -1., 1.);
+        GetParameter(0).SetPrior(std::make_shared<BCConstantPrior>());
+        GetParameter(0).Fix(0.);
+        AddParameter("x", -1.5, 1.5);
+        GetParameter(1).SetPrior(std::make_shared<BCDisjointFlatPrior>(signGap));
+    }
+    double LogLikelihood(const std::vector<double>&) override { return 0.; }
+};
+
 // What a refused SetPrecision must leave alone: states, cached densities, ladder, replica
 // identities and settings.
 static std::vector<std::vector<double> > snapshot(const BCEngineMCMC& m)
@@ -404,6 +417,91 @@ static void runConfig()
             check(throws<std::runtime_error>([&] { m.GetNewPointMetropolis(); }),
                   "manual stepping accepted a chain count changed after initialization");
         }
+    }
+    {
+        // A switch of proposal kind after initialization starts the new kind from its
+        // defaults: the initial scale factors were applied to the other kind. Here they are
+        // per-parameter widths, {0, 0.2}, as long as the number of chains: read as per-chain
+        // joint multipliers they would freeze chain 0. Every chain must keep moving.
+        FlatModel m;
+        m.SetNChains(2);
+        m.SetRandomSeed(1240);
+        m.SetProposalFunctionDof(0.);
+        m.SetInitialScaleFactors({0., 0.2});
+        m.SetProposeMultivariate(false);
+        m.SetInitialPositions(std::vector<std::vector<double> >(2, {0., -1.}));
+        m.MCMCInitialize();
+        for (unsigned i = 0; i < 10; ++i) m.GetNewPointMetropolis();
+        for (const bool joint : {true, false}) {
+            m.SetProposeMultivariate(joint);
+            std::vector<unsigned> moves(2, 0);
+            for (unsigned i = 0; i < 1000; ++i) {
+                std::vector<double> before(2);
+                for (unsigned c = 0; c < 2; ++c) before[c] = m.GetChainState(c).parameters[1];
+                m.GetNewPointMetropolis();
+                for (unsigned c = 0; c < 2; ++c) moves[c] += m.GetChainState(c).parameters[1] != before[c];
+            }
+            for (unsigned c = 0; c < 2; ++c)
+                check(moves[c] > 100, std::string("a chain stopped moving after a switch to ") +
+                      (joint ? "joint" : "factorized") + " proposals");
+        }
+    }
+    {
+        // A fresh MCMCInitialize() after ResetResults() must not reuse the previous run's
+        // joint proposal: a reset engine samples exactly as a fresh one. The first run's
+        // proposal has a tiny multiplier; the second run's settings differ in it and in
+        // gap filling.
+        PeakModel reused, fresh;
+        const std::vector<std::vector<double> > start(2, {-1.});
+        reused.SetParallelTempering({1., 3.}, 1, 1);
+        reused.SetProposeMultivariate(true);
+        reused.SetInitialScaleFactors({1e-12});
+        reused.SetRandomSeed(11);
+        reused.SetInitialPositions(start);
+        reused.MCMCInitialize();
+        reused.GetNewPointMetropolis();
+        reused.ResetResults();
+        for (PeakModel* m : {&reused, &fresh}) {
+            if (m == &fresh) {
+                m->SetParallelTempering({1., 3.}, 1, 1);
+                m->SetProposeMultivariate(true);
+            }
+            m->SetPTGapFill({0., 1.});
+            m->SetInitialScaleFactors({1.});
+            m->SetRandomSeed(21);
+            m->SetInitialPositions(start);
+            m->MCMCInitialize();
+            for (unsigned i = 0; i < 50; ++i) m->GetNewPointMetropolis();
+        }
+        check(snapshot(reused) == snapshot(fresh), "a reset engine reused the previous run's proposal");
+    }
+    {
+        // SetPrecision copies the temperatures and the swap interval, not the exchange
+        // bookkeeping. The source has one ladder's bookkeeping but four slots (SetNChains()
+        // does not resize it): an initialized destination with two ladders keeps its own
+        // replica identities, and an uninitialized one gets bookkeeping for its own layout.
+        PeakModel running, idle, source;
+        for (PeakModel* m : {&running, &idle}) {
+            m->SetParallelTempering({1., 3.}, 2, 1);
+            m->SetProposeMultivariate(false);
+        }
+        source.SetParallelTempering({1., 3.}, 1, 1);
+        source.SetNChains(4);
+        source.SetProposeMultivariate(false);
+        running.SetRandomSeed(5);
+        running.SetInitialPositions(std::vector<std::vector<double> >(4, {-1.}));
+        running.MCMCInitialize();
+        for (unsigned i = 0; i < 20; ++i) running.GetNewPointMetropolis();
+        const std::vector<unsigned> ids = running.GetReplicaIDs();
+        running.SetPrecision(source);
+        check(running.GetReplicaIDs() == ids, "SetPrecision replaced the replica identities of a running engine");
+        for (unsigned i = 0; i < 100; ++i) running.GetNewPointMetropolis();
+        std::vector<unsigned> sorted = running.GetReplicaIDs();
+        std::sort(sorted.begin(), sorted.end());
+        check(sorted == std::vector<unsigned>({0, 1, 2, 3}), "replica identities are not a permutation of the slots");
+        idle.SetPrecision(source);
+        check(idle.GetReplicaIDs() == std::vector<unsigned>({0, 1, 2, 3}),
+              "SetPrecision left exchange bookkeeping sized for another ladder");
     }
     {
         // Off by default, and switching it off again restores the original chains exactly.
