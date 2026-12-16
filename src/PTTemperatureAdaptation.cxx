@@ -67,11 +67,12 @@ void BCEngineMCMC::RecordPTTemperatureRejections()
         fWarmup.status.stage != "adapting" || fWarmup.status.temperatures_frozen) return;
     const unsigned ladders = GetNColdChains();
     // Measure ALL neighboring pairs before performing any disjoint swaps, as in
-    // Syed et al., Algorithm 1. Expected rejection avoids Bernoulli noise.
+    // Syed et al., Algorithm 1. Expected rejection avoids Bernoulli noise. Use the ratio
+    // of the exchanges themselves, gap-filling weights included.
     for (unsigned t = 0; t+1 < fPT.temperatures.size(); ++t)
         for (unsigned l = 0; l < ladders; ++l) {
-            const double delta = (1./fPT.temperatures[t]-1./fPT.temperatures[t+1]) *
-                (fMCMCStates[(t+1)*ladders+l].log_likelihood-fMCMCStates[t*ladders+l].log_likelihood);
+            double shift_a, shift_b;
+            const double delta = PTSwapLogRatio(t*ladders+l, (t+1)*ladders+l, shift_a, shift_b);
             if (std::isnan(delta)) throw std::runtime_error("Nonfinite PT temperature adaptation swap ratio");
             fPTTuning.rejection_sum[t] += -std::expm1(std::min(0., delta));
             ++fPTTuning.observations[t];

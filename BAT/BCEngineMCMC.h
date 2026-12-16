@@ -465,7 +465,8 @@ public:
      * BCDisjointFlatPrior per parameter and BCModel's default LogAPrioriProbability().
      * Local moves, interval jumps, replica exchanges and prerun reseeding all use the
      * replica's own pi_t; where w_t > 0, local moves propose a filled parameter in the
-     * parameter itself rather than in its gap-free coordinate. An exchange between indices a and b gains the prior factor
+     * parameter itself rather than in its gap-free coordinate. An exchange between
+     * indices a and b gains the prior factor
      * (w_a/w_b)^(n(x_b) - n(x_a)), so a state with a coordinate inside a gap never
      * enters an index with weight 0. Every pi_t is a valid target and pi_0 is the
      * posterior, so the cold chains stay exact; the weights only change how states
@@ -476,6 +477,7 @@ public:
      * with at least two intervals overlapping its limits (unequal widths are allowed).
      * Empty means every such parameter. Temperature tuning (SetPTTemperatureAdaptation)
      * moves the temperatures, not the weights: weights stay with the temperature index.
+     * Its rejection estimates use the full exchange ratio, gap factor included.
      *
      * A point with a filled coordinate inside a gap is evaluated with
      * LogLikelihoodForGapFill(): MPI workers receive evaluation code
@@ -487,7 +489,9 @@ public:
      * not fill that gap at that slot, they start from the nearest interval edge.
      * Empty weights disable the feature (default): no evaluations, random numbers or
      * files change. Configure before MCMC initialization; the parameters
-     * are checked here when they exist, and again at MCMC initialization. */
+     * are checked here when they exist, and again at MCMC initialization.
+     * SetPrecision() copies these settings, but refuses to change them on an engine
+     * that has started sampling. */
     void SetPTGapFill(const std::vector<double>& weights,
                       const std::vector<std::string>& parameters = std::vector<std::string>());
     bool GetPTGapFill() const { return !fGapFill.weights.empty(); }
@@ -1346,9 +1350,13 @@ public:
     { if (other) SetPrecision(*other); }
 
     /**
-     * Copy precision for the MCMC run from other model. Interval-jump settings are
-     * copied, but the eligible parameters are found again from this model's own
-     * parameters (which throws std::invalid_argument for an unsupported layout). */
+     * Copy precision for the MCMC run from other model. Interval-jump and gap-filling
+     * settings are copied, but the eligible parameters are found again from this model's
+     * own parameters (which throws std::invalid_argument for an unsupported layout).
+     * Gap filling changes the hot targets, and an engine that has started sampling keeps
+     * its states and cached densities: there a different gap-filling configuration
+     * (weights or filled parameters) throws std::logic_error. Both checks run before
+     * anything is changed. */
     void SetPrecision(const BCEngineMCMC& other);
 
     /**
@@ -2334,8 +2342,9 @@ protected:
         std::vector<GapFillPhase> phases; // current phase last
         bool active = false;
     } fGapFill;
-    /** Filled parameters and their intervals; throws for unknown or unsupported names. */
-    void FindGapFillParameters(std::vector<unsigned>& parameters,
+    /** Parameters filled for the requested names (empty: every eligible one) and their
+     * intervals; throws std::invalid_argument for unknown or unsupported names. */
+    void FindGapFillParameters(const std::vector<std::string>& names, std::vector<unsigned>& parameters,
                                std::vector<std::vector<std::pair<double, double> > >& intervals) const;
     void InitializeGapFill();
     void BeginGapFillPhase(const std::string& phase);
@@ -2346,13 +2355,21 @@ protected:
     double GapFillLogWeight(unsigned chain) const;
     /** MPI evaluation code of point x for chain: 1 (LogEval), kGapFillEvaluation
      * (likelihood alone) or 0 (no evaluation, rejected: inside a gap at weight 0, or
-     * zero prior for another reason). */
+     * zero prior for another reason). Selects the chain (UpdateChainIndex) before it
+     * calls the prior, so that a prior using GetCurrentChain() sees its own replica. */
     double GapFillEvaluationCode(unsigned chain, const std::vector<double>& x);
-    /** Prior, likelihood and posterior of x for chain from the value returned for `code`. */
+    /** Prior, likelihood and posterior of x for chain from the value returned for `code`.
+     * Selects the chain before it calls the prior, as GapFillEvaluationCode(). */
     void GapFillSplit(unsigned chain, const std::vector<double>& x, double code, double value,
                       double& prior, double& likelihood, double& probability);
     /** Change of the log prior of state x moved from chain `from` to chain `to`. */
     double GapFillPriorShift(const std::vector<double>& x, unsigned from, unsigned to) const;
+    /** Log Metropolis ratio for exchanging the states of slots a and b (adjacent
+     * temperature indices, same ladder): the tempered likelihood difference plus the
+     * gap-filling prior shifts, returned in shift_a (state of a moved to b) and shift_b.
+     * Shared by the exchanges and the temperature-adaptation estimate, so that both
+     * use the same ratio. */
+    double PTSwapLogRatio(unsigned a, unsigned b, double& shift_a, double& shift_b) const;
     /** Evaluate the chain's thread-local point at MCMC initialization. */
     void EvaluateInitialPoint(unsigned chain);
     /** Loaded starting positions: move coordinates inside a gap that this run does

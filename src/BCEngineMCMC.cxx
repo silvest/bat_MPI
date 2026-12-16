@@ -483,6 +483,19 @@ void BCEngineMCMC::SetPrecision(BCEngineMCMC::Precision precision)
 // ---------------------------------------------------------
 void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
 {
+    // Gap filling: find the parameters that the copied names fill in this engine before
+    // changing anything, so that an invalid name leaves the engine as it was. Once
+    // sampling has started, Metropolis() continues from the current states and their
+    // cached log priors, which belong to the current gap-filling targets: a state inside
+    // a gap that the new settings do not fill could even swap into a cold chain.
+    std::vector<unsigned> gap_parameters;
+    std::vector<std::vector<std::pair<double, double> > > gap_intervals;
+    if (!other.fGapFill.weights.empty() && GetNParameters())
+        FindGapFillParameters(other.fGapFill.names, gap_parameters, gap_intervals);
+    if (fMCMCPhase != kUnsetPhase && (other.fGapFill.weights != fGapFill.weights ||
+        gap_parameters != fGapFill.parameters || gap_intervals != fGapFill.intervals))
+        throw std::logic_error("SetPrecision: cannot change the gap-filling settings of an engine that has "
+                               "started sampling; copy them before MCMC initialization");
     SetNChains(other.fMCMCNChains);
     fPT = other.fPT;
     fPTTuning = other.fPTTuning;
@@ -502,14 +515,12 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fIntervalJumps.intervals.clear();
     if (fIntervalJumps.enabled && GetNParameters())
         FindIntervalJumpParameters(fIntervalJumps.parameters, fIntervalJumps.intervals);
-    // Gap filling: likewise copy the weights and requested names, and rebuild the
-    // filled parameters from this engine's own priors and limits.
+    // Gap filling: likewise copy the weights and requested names, with the filled
+    // parameters found above from this engine's own priors and limits.
     fGapFill.weights = other.fGapFill.weights;
     fGapFill.names = other.fGapFill.names;
-    fGapFill.parameters.clear();
-    fGapFill.intervals.clear();
-    if (!fGapFill.weights.empty() && GetNParameters())
-        FindGapFillParameters(fGapFill.parameters, fGapFill.intervals);
+    fGapFill.parameters.swap(gap_parameters);
+    fGapFill.intervals.swap(gap_intervals);
     fProposalCache = other.fProposalCache;
     fMCMCNLag                             = other.fMCMCNLag;
     fMCMCNIterationsPreRunMin             = other.fMCMCNIterationsPreRunMin;
@@ -2164,6 +2175,19 @@ void BCEngineMCMC::UpdateReplicaJourneys()
     }
 }
 
+double BCEngineMCMC::PTSwapLogRatio(unsigned a, unsigned b, double& shift_a, double& shift_b) const
+{
+    const ChainState& A = fMCMCStates[a];
+    const ChainState& B = fMCMCStates[b];
+    // Gap filling: the two targets also differ in the weight of the gaps. The log prior
+    // of x_b changes by shift_b when it moves to a, that of x_a by shift_a (-inf: a state
+    // inside a gap cannot enter a temperature with weight 0).
+    shift_b = GapFillPriorShift(B.parameters, b, a);
+    shift_a = GapFillPriorShift(A.parameters, a, b);
+    return (1. / GetChainTemperature(a) - 1. / GetChainTemperature(b)) * (B.log_likelihood - A.log_likelihood)
+           + (shift_a + shift_b);
+}
+
 void BCEngineMCMC::ExchangeReplicas()
 {
     RecordPTTemperatureRejections();
@@ -2176,14 +2200,8 @@ void BCEngineMCMC::ExchangeReplicas()
             const unsigned a = t * ladders + l, b = (t + 1) * ladders + l;
             ++fPT.attempts[t];
             ++fPT.ladder_attempts[t*ladders+l];
-            double delta = (1. / fPT.temperatures[t] - 1. / fPT.temperatures[t+1]) *
-                           (fMCMCStates[b].log_likelihood - fMCMCStates[a].log_likelihood);
-            // Gap filling: the two targets also differ in the weight of the gaps. The log
-            // prior of x_b changes by shift_b when it moves to a, that of x_a by shift_a
-            // (-inf: a state inside a gap cannot enter a temperature with weight 0).
-            const double shift_b = GapFillPriorShift(fMCMCStates[b].parameters, b, a);
-            const double shift_a = GapFillPriorShift(fMCMCStates[a].parameters, a, b);
-            delta += shift_a + shift_b;
+            double shift_a, shift_b;
+            const double delta = PTSwapLogRatio(a, b, shift_a, shift_b);
             const bool accepted = delta >= 0. || std::log(fMCMCThreadLocalStorage[a].rng->Rndm()) < delta;
             RecordPTDiagnosticSwap(a, b, accepted);
             if (accepted) {

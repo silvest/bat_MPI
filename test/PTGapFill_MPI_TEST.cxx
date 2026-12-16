@@ -24,12 +24,15 @@
 //
 // Every production sweep also checks that each replica's cached log prior is
 // log p(fold(x)) + n(x) log w_t, its cached likelihood is L(x), and that the engine's
-// gap statistics match the replicas.
+// gap statistics match the replicas. On rank 0, every prior call for a folded point
+// checks that the engine selected the replica the point came from (GetCurrentChain()).
 //
-// Scenarios: config (validation, folding, SetPrecision, off means unchanged), plain
-// (PT without gap filling: stuck), fill (factorized proposals, 3 MPI ranks), fillmv
-// (multivariate, staged warmup, temperature adaptation, reseeding, 3 MPI ranks), cache
-// (a saved proposal with a hot replica inside a gap, loaded with and without gap filling).
+// Scenarios: config (validation, folding, SetPrecision before and after sampling started,
+// off means unchanged), plain (PT without gap filling: stuck), fill (factorized proposals,
+// 3 MPI ranks), fillmv (multivariate, staged warmup, temperature adaptation, reseeding,
+// 3 MPI ranks), jumps (with interval jumps), cache (a saved proposal with a hot replica
+// inside a gap, loaded with and without gap filling), adapt (temperature adaptation
+// estimates the exchange rejection with the gap weights).
 // Optional arguments: scenario, seed, production sweeps.
 #include <BAT/BCModel.h>
 #include <BAT/BCDisjointFlatPrior.h>
@@ -52,9 +55,9 @@ typedef std::vector<std::pair<double, double> > Intervals;
 static void check(bool ok, const std::string& message)
 { if (!ok) throw std::runtime_error(message); }
 
-template <class F> static bool throws(F f)
+template <class E = std::invalid_argument, class F> static bool throws(F f)
 {
-    try { f(); } catch (const std::invalid_argument&) { return true; }
+    try { f(); } catch (const E&) { return true; }
     return false;
 }
 
@@ -71,6 +74,8 @@ public:
     std::vector<double> w;                         // gap weights used for the checks (empty: off)
     std::vector<unsigned long long> positive, gap; // per temperature index, production
     unsigned long long samples = 0, gapCalls = 0;
+    bool chainCheck = false;                       // rank 0: check the replica of folded prior calls
+    unsigned long long foldedCalls = 0, wrongChain = 0;
     std::vector<double> sum;                       // per parameter, all replicas: off-means-unchanged check
 
     GapModel() : BCModel("gap_fill_test") {
@@ -87,12 +92,29 @@ public:
         return -0.5 * std::pow((p[1] - f(p[0])) / s, 2) + (p[0] > 0. ? std::log(3.) : 0.)
                - 0.5 * std::pow((std::abs(p[2]) - 1.) / 0.2, 2);
     }
+    // A prior that depends on the replica must see the right one. The engine calls the
+    // prior for a folded point (x moved from inside its gap to an edge) when it decides
+    // whether to evaluate a proposal and when it splits the result. Neither folding nor
+    // interval jumps change y, and a local move either keeps it or draws a new value:
+    // a folded point whose y is that of another replica's state, but not of the
+    // selected one, was built from that other replica.
+    double LogAPrioriProbability(const std::vector<double>& p) override {
+        if (chainCheck && std::abs(p[0]) == 0.5) {
+            ++foldedCalls;
+            if (GetChainState(GetCurrentChain()).parameters[1] != p[1])
+                for (unsigned c = 0; c < GetNChains(); ++c)
+                    if (GetChainState(c).parameters[1] == p[1]) { ++wrongChain; break; }
+        }
+        return BCModel::LogAPrioriProbability(p);
+    }
     double LogLikelihoodForGapFill(const std::vector<double>& p) override {
         check(inGap(p[0]), "likelihood-only evaluation outside a filled gap");
         ++gapCalls;
         return BCModel::LogLikelihoodForGapFill(p);
     }
     void MCMCUserIterationInterface() override {
+        const bool checking = chainCheck;
+        chainCheck = false; // the checks below call the prior for every replica
         const unsigned n = GetNColdChains(), slots = GetNChains() / n;
         if (positive.empty()) {
             positive.assign(slots, 0);
@@ -120,6 +142,7 @@ public:
                   "cached posterior is not prior + likelihood");
         }
         ++samples;
+        chainCheck = checking;
     }
     double fraction(const std::vector<unsigned long long>& count, unsigned t) const {
         return double(count[t]) / (samples * GetNColdChains());
@@ -222,6 +245,45 @@ static void runConfig()
               "SetPrecision did not rebuild the filled parameters");
     }
     {
+        // Once sampling has started, Metropolis() continues from the current states and
+        // their cached priors: SetPrecision must not change the gap filling (a hot state
+        // left inside the gap could swap into a cold chain), and must leave the engine
+        // untouched when it refuses. Unchanged gap filling is copied, and the continued
+        // run keeps every cold point inside the support (checked every sweep).
+        GapModel destination, off, same, other;
+        configure(destination, 1234, false);
+        destination.SetPTGapFill(weights, {"x"});
+        destination.w = weights;
+        destination.SetNIterationsRun(200);
+        startNegative(destination);
+        destination.MarginalizeAll(BCIntegrate::kMargMetropolis);
+        configure(off, 1235, false);
+        off.SetNIterationsRun(300);
+        configure(other, 1236, false);
+        other.SetPTGapFill(weights, {"z"});
+        other.SetNIterationsRun(300);
+        configure(same, 1237, false);
+        same.SetPTGapFill(weights, {"x"});
+        same.SetNIterationsRun(300);
+        check(throws<std::logic_error>([&] { destination.SetPrecision(off); }),
+              "SetPrecision switched gap filling off on a running engine");
+        check(throws<std::logic_error>([&] { destination.SetPrecision(other); }),
+              "SetPrecision changed the filled parameters of a running engine");
+        check(destination.GetPTGapFillWeights() == weights && destination.GetPTGapFillParameters() == std::vector<unsigned>({0})
+              && destination.GetNIterationsRun() == 200, "a refused SetPrecision changed the engine");
+        destination.SetPrecision(same);
+        check(destination.GetNIterationsRun() == 300, "SetPrecision with unchanged gap filling was not applied");
+        const unsigned long long before = destination.samples;
+        destination.Metropolis();
+        check(destination.samples == before + 300, "the continued run did not sample");
+        // An engine that has not started yet takes any valid settings.
+        GapModel fresh;
+        configure(fresh, 1238, false);
+        fresh.SetPTGapFill(weights, {"x"});
+        fresh.SetPrecision(off);
+        check(!fresh.GetPTGapFill(), "SetPrecision did not switch gap filling off before initialization");
+    }
+    {
         // Off by default, and switching it off again restores the original chains exactly.
         std::vector<double> sums[2];
         for (unsigned run = 0; run < 2; ++run) {
@@ -250,6 +312,66 @@ public:
     }
 };
 
+// Temperature adaptation estimates the rejection of every neighbouring exchange from
+// the exchange ratio itself. x has the sign-gap prior and log L = -x^2 / (2 0.05^2), so
+// replicas with gap weight > 0 sit inside the gap (leaving it costs L^(1/T) ~ e^-25 at
+// T = 2), and the cold chains next to its edges. An exchange between the cold and the
+// first hot index would move a state with a coordinate inside the gap to weight 0: it
+// is always rejected, although the likelihood alone favours it (by e^25).
+class AdaptModel : public BCModel {
+public:
+    AdaptModel() : BCModel("gap_fill_adapt_test") {
+        AddParameter("x", -1.5, 1.5);
+        GetParameter(0).SetPrior(std::make_shared<BCDisjointFlatPrior>(signGap));
+    }
+    double LogLikelihood(const std::vector<double>& p) override { return -0.5 * std::pow(p[0] / s, 2); }
+    void MCMCUserIterationInterface() override {
+        for (unsigned c = 0; c < GetNColdChains(); ++c)
+            check(!inGap(GetChainState(c).parameters[0]), "a cold replica entered the gap");
+    }
+};
+
+static void runAdapt(unsigned seed)
+{
+    const std::string file = "pt_gap_fill_test_adapt_temperatures.csv";
+    const unsigned n = 2;
+    AdaptModel m;
+    m.SetRandomSeed(seed);
+    m.SetProposeMultivariate(false);
+    m.SetParallelTempering({1., 2., 4.}, n, 1);
+    m.SetPTGapFill({0., 0.5, 1.});
+    m.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 50);
+    m.SetNIterationsPreRunMin(200);
+    m.SetNIterationsPreRunMax(400);
+    m.SetNIterationsPreRunCheck(50);
+    m.SetPTTemperatureAdaptation(true, 100, 1, 0.5);
+    m.SetPTTemperatureAdaptationOutput(file);
+    m.SetNIterationsRun(100);
+    // Cold chains outside the gap, hot ones inside it (allowed: their weight is > 0).
+    std::vector<std::vector<double> > start(m.GetNChains(), {0.});
+    for (unsigned c = 0; c < n; ++c) start[c] = {-1.};
+    m.SetInitialPositions(start);
+    m.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    // Columns: update, sweep, temperature_index, old_temperature, temperature,
+    // mean_rejection_to_next, ...; the first update, cold edge.
+    std::ifstream in(file.c_str());
+    std::string line;
+    double rejection = -1.;
+    check(std::getline(in, line) && line.rfind("update,sweep,temperature_index,old_temperature,temperature,"
+                                               "mean_rejection_to_next,", 0) == 0, "missing temperature-adaptation CSV");
+    while (std::getline(in, line)) {
+        std::vector<std::string> field;
+        std::stringstream row(line);
+        for (std::string f; std::getline(row, f, ',');) field.push_back(f);
+        if (field.size() > 5 && field[0] == "1" && field[2] == "0") rejection = std::stod(field[5]);
+    }
+    in.close();
+    std::remove(file.c_str());
+    check(rejection >= 0., "no first temperature update for the cold edge");
+    std::cout << "adapt: first update, mean rejection T=1 <-> T=2 " << rejection << " (exact 1)" << std::endl;
+    check(rejection == 1., "the temperature adaptation ignored the gap weights in the exchange ratio");
+}
+
 int main(int argc, char** argv)
 {
     MPI_Init(&argc, &argv);
@@ -259,14 +381,20 @@ int main(int argc, char** argv)
     try {
         const std::string scenario = argc > 1 ? argv[1] : "fill";
         check(scenario == "config" || scenario == "plain" || scenario == "fill" || scenario == "fillmv"
-              || scenario == "cache", "unknown scenario");
+              || scenario == "jumps" || scenario == "cache" || scenario == "adapt", "unknown scenario");
         BCLog::SetLogLevelScreen(BCLog::nothing);
-        if (scenario == "config" || scenario == "cache") {
+        if (scenario == "config" || scenario == "cache" || scenario == "adapt") {
             check(size == 1, "this scenario runs on one rank");
         }
         if (scenario == "config") {
             runConfig();
             std::cout << "PASS config" << std::endl;
+            MPI_Finalize();
+            return 0;
+        }
+        if (scenario == "adapt") {
+            runAdapt(argc > 2 ? std::stoul(argv[2]) : 13579);
+            std::cout << "PASS adapt" << std::endl;
             MPI_Finalize();
             return 0;
         }
@@ -333,14 +461,19 @@ int main(int argc, char** argv)
         if (scenario != "plain") {
             m.SetPTGapFill(weights, {"x"});
             m.w = weights;
+            m.chainCheck = true;
         }
+        // Interval jumps on x and z: a jump of z alone evaluates a hot replica whose x
+        // may lie inside the gap, through the folded prior.
+        if (scenario == "jumps")
+            m.SetIntervalJumps(true, 0.5, 1);
         if (multivariate) {
             m.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 1000);
             m.SetNIterationsPreRunMax(8000);
             m.SetPTTemperatureAdaptation(true, 1000, 2, 0.5);
             m.SetPTPreRunReseeding(true, 1., 5);
         }
-        const unsigned run = argc > 3 ? std::stoul(argv[3]) : 40000;
+        const unsigned run = argc > 3 ? std::stoul(argv[3]) : (scenario == "jumps" ? 5000 : 40000);
         m.SetNIterationsRun(run);
         startNegative(m);
         m.MarginalizeAll(BCIntegrate::kMargMetropolis);
@@ -371,6 +504,9 @@ int main(int argc, char** argv)
             }
             check(m.gap[0] == 0, "cold replicas inside the gap");
             check(m.gapCalls > 0, "rank 0 never evaluated a filled gap");
+            report << "\n  prior calls for folded points: " << m.foldedCalls << ", for the wrong replica: " << m.wrongChain;
+            check(m.foldedCalls > 0, "no prior call for a folded point");
+            check(m.wrongChain == 0, "the prior of a folded point was called with another replica selected");
             std::cout << scenario << ":" << report.str() << std::endl;
             // Single-coordinate steps follow the diagonal valley through the gap slowly,
             // so with factorized proposals the sectors mix over ~1e4 sweeps: check that
@@ -379,9 +515,17 @@ int main(int argc, char** argv)
             // deviation 0.19 factorized, 0.06 joint).
             if (multivariate)
                 check(worstP < 0.05, "sector weights differ from the exact target");
-            else
+            else if (scenario == "fill")
                 check(m.fraction(m.positive, 0) > 0.3, "the cold chains did not cross through the hot replicas");
-            check(worstG < (multivariate ? 0.15 : 0.3), "gap occupancy differs from the exact target: wrong gap weights");
+            // The jumps scenario is short: it checks the replica selection, not the target.
+            if (scenario != "jumps")
+                check(worstG < (multivariate ? 0.15 : 0.3), "gap occupancy differs from the exact target: wrong gap weights");
+            else {
+                const std::vector<BCEngineMCMC::IntervalJumpCounts> jumps = m.GetIntervalJumpStatistics("production");
+                unsigned long long hot = 0;
+                for (unsigned t = 1; t < T.size(); ++t) hot += jumps.at(t * m.GetNParameters() + 2).attempts;
+                check(hot > 0, "no interval jumps of z in hot replicas");
+            }
             std::ifstream in((prefix + "pt_gap_fill.csv").c_str());
             std::string line;
             check(std::getline(in, line) && line == "phase,sweeps,temperature_index,temperature,weight,replica_sweeps,"

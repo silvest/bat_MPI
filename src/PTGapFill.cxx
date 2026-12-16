@@ -71,7 +71,7 @@ void BCEngineMCMC::SetPTGapFill(const std::vector<double>& weights, const std::v
     // Check the parameters now if they already exist; MCMC initialization checks again.
     if (!weights.empty() && GetNParameters()) {
         try {
-            FindGapFillParameters(fGapFill.parameters, fGapFill.intervals);
+            FindGapFillParameters(fGapFill.names, fGapFill.parameters, fGapFill.intervals);
         } catch (...) {
             fGapFill = previous;
             throw;
@@ -92,13 +92,12 @@ double BCEngineMCMC::LogLikelihoodForGapFill(const std::vector<double>&)
                            "LogLikelihoodForGapFill() (BCModel does)");
 }
 
-void BCEngineMCMC::FindGapFillParameters(std::vector<unsigned>& parameters,
+void BCEngineMCMC::FindGapFillParameters(const std::vector<std::string>& names, std::vector<unsigned>& parameters,
         std::vector<std::vector<std::pair<double, double> > >& intervals) const
 {
     parameters.clear();
     intervals.clear();
     const unsigned n = GetNParameters();
-    const std::vector<std::string>& names = fGapFill.names;
     std::vector<bool> requested(n, names.empty());
     for (const std::string& name : names) {
         unsigned p = 0;
@@ -155,7 +154,7 @@ void BCEngineMCMC::InitializeGapFill()
     if (G.weights.size() != fPT.temperatures.size())
         throw std::invalid_argument(Form("Gap filling needs one weight per temperature: %u weights for %u temperatures",
                                          unsigned(G.weights.size()), unsigned(fPT.temperatures.size())));
-    FindGapFillParameters(G.parameters, G.intervals);
+    FindGapFillParameters(G.names, G.parameters, G.intervals);
     G.path = !G.output.empty() ? G.output
         : (!fPTDiagnostics.prefix.empty() ? fPTDiagnostics.prefix + "pt_gap_fill.csv" : std::string());
     std::ostringstream w;
@@ -201,13 +200,16 @@ double BCEngineMCMC::GapFillEvaluationCode(unsigned chain, const std::vector<dou
     if (!(fGapFill.weights.at(chain / GetNColdChains()) > 0.))
         return 0.;
     // Outside the support for another reason (say, an unfilled parameter in its own
-    // gap): reject without evaluating the likelihood, as LogEval() would.
+    // gap): reject without evaluating the likelihood, as LogEval() would. The prior
+    // may depend on GetCurrentChain(): select this replica first, whatever the caller.
+    UpdateChainIndex(chain);
     return std::isfinite(LogAPrioriProbability(folded)) ? kGapFillEvaluation : 0.;
 }
 
 void BCEngineMCMC::GapFillSplit(unsigned chain, const std::vector<double>& x, double code, double value,
                                 double& prior, double& likelihood, double& probability)
 {
+    UpdateChainIndex(chain); // the prior may depend on GetCurrentChain()
     if (code == kGapFillEvaluation) {
         std::vector<double> folded;
         const unsigned n = CountGapCoordinates(x, &folded);
@@ -261,7 +263,7 @@ void BCEngineMCMC::FoldLoadedGapPositions(std::vector<std::vector<double> >& pos
     std::vector<unsigned> filled;
     std::vector<std::vector<std::pair<double, double> > > unused;
     if (!fGapFill.weights.empty() && fGapFill.weights.size() == fPT.temperatures.size())
-        FindGapFillParameters(filled, unused);
+        FindGapFillParameters(fGapFill.names, filled, unused);
     const unsigned ladders = GetNColdChains();
     unsigned moved = 0, replicas = 0;
     for (unsigned c = 0; c < positions.size(); ++c) {
