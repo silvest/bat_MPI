@@ -150,6 +150,12 @@ static void config()
         rejected(m, "needs a lower limit >= 0");
     }
     {
+        Model m; configure(m, true, false);
+        BCEngineMCMC::ModeJump A{"A", {0.}, {1.}}, B{"B", {5.}, {1.}};
+        m.SetModeJumps({"b"}, {A, B}, 2.);
+        rejected(m, "which mode jumps do not support");
+    }
+    {
         // A fixed parameter is ignored.
         Model m; configure(m, true, false);
         m.GetParameter(1).Fix(1.);

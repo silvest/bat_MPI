@@ -36,6 +36,7 @@
 #include <TVectorD.h>
 
 #include <algorithm>
+#include <functional>
 #include <limits>
 #include <map>
 #include <string>
@@ -63,6 +64,10 @@ class BCDisjointFlatPrior;
 /** Defined when BCEngineMCMC offers local proposals in log or logit coordinates
  * (SetProposalTransform). */
 #define BAT_HAS_PROPOSAL_TRANSFORMS 1
+
+/** Defined when BCEngineMCMC offers mode-jump moves between the modes of a library
+ * (SetModeJumps). */
+#define BAT_HAS_MODE_JUMPS 1
 
 // ---------------------------------------------------------
 
@@ -552,7 +557,8 @@ public:
      * or rounds onto a logit bound, is rejected without evaluation.
      *
      * Not for parameters with a BCDisjointFlatPrior (they step in their gap-free
-     * coordinate). Interval jumps, gap filling and replica exchanges do not move
+     * coordinate), nor for the parameters of a mode-jump library (SetModeJumps).
+     * Interval jumps, gap filling and replica exchanges do not move
      * transformed parameters, or move whole states, and are unaffected. A proposal
      * cache (SaveProposalFunction) records the transforms and is loaded only by a run
      * with the same ones. kProposalLinear removes a transform. Parameters are named, as
@@ -565,6 +571,152 @@ public:
     ProposalTransform GetProposalTransform(const std::string& parameter) const;
     /** All transforms that are not linear, by parameter name. */
     const std::map<std::string, ProposalTransform>& GetProposalTransforms() const { return fProposalTransformNames; }
+    /** One mode of a mode-jump library (SetModeJumps): a label, the center `mean` and the
+     * lower-triangular Cholesky factor L of a covariance (`cholesky`, d*d values row by
+     * row), both over the library's d parameters in their order. Entries above the
+     * diagonal must be 0, the diagonal positive. */
+    struct ModeJump {
+        std::string label;
+        std::vector<double> mean;
+        std::vector<double> cholesky;
+    };
+    /** Intervals of a library parameter with a disjoint flat prior, in increasing order.
+     * The library then describes that parameter in its gap-free coordinate u, the
+     * allowed width below x (as BCDisjointFlatPrior::ToContiguous()): u runs over [0, total
+     * width] and each interval is a translation of a piece of it. Empty: the parameter
+     * itself. */
+    typedef std::vector<std::pair<double, double> > ModeJumpIntervals;
+    /** Optional mode-jump ("darting") Metropolis move between known, well separated
+     * modes of the posterior, in every phase (prerun, warmup/settling, production) and
+     * in every replica at every temperature.
+     *
+     * The library names d free parameters S, a radius r > 0 and K >= 2 modes, each with a
+     * center m_k and a Cholesky factor L_k over S. The dart of mode k is the ellipsoid
+     * |z_k(x)| < r of the whitened coordinate z_k(x) = L_k^{-1} (y(x_S) - m_k), where y is
+     * the library coordinate: the parameter itself, or, for a parameter given `intervals`
+     * (which must equal those of its BCDisjointFlatPrior), its gap-free coordinate. That
+     * map has unit Jacobian, so it changes no ratio, and mapped points never land in a
+     * gap: a library can then span the gaps of many such parameters at once. A state
+     * inside a gap (a hot replica with gap filling) lies in no dart. Once per
+     * sweep, after the local moves and interval jumps and before replica exchange, each
+     * replica independently attempts a jump with the given probability, in (0, 1). From
+     * a state inside the dart of mode i alone, it draws another mode j uniformly and
+     * proposes the point with the same whitened coordinate in mode j,
+     *   y(x'_S) = m_j + L_j L_i^{-1} (y(x_S) - m_i),   every other parameter unchanged,
+     * accepted with the Metropolis ratio of the replica's tempered target times the
+     * Jacobian, min(1, exp[(logL' - logL)/T + log prior' - log prior] |det L_j|/|det L_i|).
+     * A state in no dart, or in several, does not move. A proposal outside the
+     * parameter limits, with zero prior (inside a gap at gap-filling weight 0) or inside
+     * another dart besides that of j is rejected without evaluation.
+     *
+     * Detailed balance holds for every library. The map is a bijection between the
+     * parts of darts i and j that lie in no other dart, the map from j back to i is its
+     * inverse (both keep z), the target mode is drawn uniformly in both directions, and
+     * the Jacobian enters the ratio. Attempting the move with a fixed probability per
+     * sweep is a state-independent mixture with the identity. The library only sets the
+     * efficiency: build it from earlier chains (diagnostics/build_mode_library.py), with
+     * modes whose covariances match the posterior and darts that hold most samples of
+     * each mode. Within the darts, the move weighs the modes against each other, so their
+     * relative masses come out right even where nothing else crosses between them; a
+     * mode missing from the library is reached only by the other moves.
+     *
+     * The parameters must exist and be free; they are checked here when the model has
+     * parameters, and again at MCMC initialization. Acceptance and occupancy counts are
+     * kept per phase and temperature slot (summed over ladders), apart from the
+     * local-move efficiencies; see GetModeJumpStatistics(), GetModeOccupancy() and
+     * SetModeJumpOutput(). Accepted jumps count as local changes in the PT region
+     * diagnostics, and MCMCCurrentPointInterface() is called for every jump with a
+     * proposal, accepted or not. Off by default: no random numbers, evaluations or files
+     * then change. Configure before MCMC initialization. */
+    void SetModeJumps(const std::vector<std::string>& parameters, const std::vector<ModeJump>& modes,
+                      double radius, double probability = 0.1,
+                      const std::vector<ModeJumpIntervals>& intervals = std::vector<ModeJumpIntervals>());
+    /** As above, with the library read by ReadModeJumpLibrary(). */
+    void SetModeJumps(const std::string& library, double probability = 0.1);
+    /** Switch mode jumps off (default). */
+    void DisableModeJumps();
+    bool GetModeJumps() const { return fModeJumps.enabled; }
+    double GetModeJumpProbability() const { return fModeJumps.probability; }
+    double GetModeJumpRadius() const { return fModeJumps.radius; }
+    const std::vector<std::string>& GetModeJumpParameterNames() const { return fModeJumps.names; }
+    const std::vector<ModeJump>& GetModeJumpModes() const { return fModeJumps.modes; }
+    /** Intervals per library parameter (empty: none in the gap-free coordinate). */
+    const std::vector<ModeJumpIntervals>& GetModeJumpIntervals() const { return fModeJumps.intervals; }
+    /** Which states a mode owns. kModeJumpExclusive (default): the states in its dart
+     * and in no other. kModeJumpNearest: the states in its dart whose whitened distance
+     * |z_k| to it is smaller than to every other mode whose dart contains them (ties go
+     * to the lower index). Both partition the darts into disjoint regions, which is all
+     * detailed balance needs: a jump from region i is kept only if it lands in region j,
+     * and the map from j back to i inverts it. In many dimensions every point lies at
+     * |z| close to sqrt(d), so darts large enough to hold a mode overlap those of modes
+     * a few widths away, and the exclusive rule leaves many states unable to jump; the
+     * nearest rule assigns them. Configure before MCMC initialization. */
+    enum ModeJumpRegions { kModeJumpExclusive, kModeJumpNearest };
+    void SetModeJumpRegions(ModeJumpRegions regions);
+    ModeJumpRegions GetModeJumpRegions() const { return fModeJumps.regions; }
+    /** Indices of the library parameters, as found at the last MCMC initialization (or
+     * at SetModeJumps() or SetPrecision()). */
+    const std::vector<unsigned>& GetModeJumpParameters() const { return fModeJumps.parameters; }
+    /** Mode-jump library file, plain text:
+     *   BAT_MODE_JUMPS 1 (or 2)
+     *   PARAMETERS d        then d lines, each a parameter name in double quotes; in
+     *                       version 2 followed by n >= 0 and the n intervals a1 b1 ... an bn
+     *                       of a parameter in its gap-free coordinate (n = 0: none)
+     *   RADIUS r
+     *   MODES K             then K blocks:
+     *   MODE "label"        a line with the d values of the center, and d lines with
+     *                       row i (0-based) of L: its first i + 1 entries
+     *   END
+     * A double quote inside a name or label is written twice. Reading checks the
+     * library as SetModeJumps() does and throws std::invalid_argument (std::runtime_error
+     * if the file cannot be opened), also for a file with intervals read without
+     * `intervals`. Writing uses version 1 unless some parameter has intervals. */
+    static void ReadModeJumpLibrary(const std::string& filename, std::vector<std::string>& parameters,
+                                    std::vector<ModeJump>& modes, double& radius,
+                                    std::vector<ModeJumpIntervals>* intervals = nullptr);
+    static void WriteModeJumpLibrary(const std::string& filename, const std::vector<std::string>& parameters,
+                                     const std::vector<ModeJump>& modes, double radius,
+                                     const std::vector<ModeJumpIntervals>& intervals = std::vector<ModeJumpIntervals>());
+    /** Optional statistics CSVs, rewritten at every PT diagnostics checkpoint (every 1000
+     * sweeps without PT diagnostics) and at the end of each phase. Default to the PT
+     * diagnostics prefix + "pt_mode_jumps.csv" and "pt_mode_occupancy.csv"; otherwise no
+     * file is written. An empty name skips that file.
+     * Jumps: phase, sweeps, temperature_index, temperature, from_mode, from_label,
+     * to_mode, to_label, attempts, accepted, acceptance_rate, invalid_proposals,
+     * nonfinite_evaluations, log_jacobian, mean_log_ratio, max_log_ratio; one row per
+     * ordered pair of modes. The log ratio is the log Metropolis ratio of an evaluated
+     * proposal with a finite target (Jacobian included); its mean and maximum are nan
+     * without one.
+     * Occupancy: phase, sweeps, temperature_index, temperature, mode, label,
+     * replica_sweeps, fraction, attempts, accepted; one row per mode, then mode -1
+     * (label "none": in no dart) and -2 ("several"). Replicas are classified at every
+     * sweep, before the jump step; attempts are the sweeps that tried a jump from there.
+     * Not copied with an engine. */
+    void SetModeJumpOutput(const std::string& jumps, const std::string& occupancy);
+    /** Counters of one ordered pair of modes at one temperature slot. */
+    struct ModeJumpCounts {
+        unsigned long long attempts = 0, accepted = 0, invalid = 0, nonfinite = 0;
+        /** Over the finite evaluations (attempts - invalid - nonfinite): sum and maximum
+         * of the log Metropolis ratio, Jacobian included. */
+        double sum_log_ratio = 0., max_log_ratio = -std::numeric_limits<double>::infinity();
+    };
+    /** Counters of one mode (or no dart, several darts) at one temperature slot. */
+    struct ModeOccupancyCounts {
+        unsigned long long replica_sweeps = 0, attempts = 0, accepted = 0;
+    };
+    /** Jump counters of a phase, indexed by (temperature slot * K + from) * K + to; empty
+     * if that phase did not run. */
+    std::vector<ModeJumpCounts> GetModeJumpStatistics(const std::string& phase) const;
+    /** Occupancy counters of a phase, indexed by temperature slot * (K + 2) + mode, where
+     * mode K means no dart and K + 1 several darts; empty if that phase did not run. */
+    std::vector<ModeOccupancyCounts> GetModeOccupancy(const std::string& phase) const;
+    /** Write the CSVs described at SetModeJumpOutput(); an empty name skips that file. */
+    void WriteModeJumpStatistics(const std::string& jumps, const std::string& occupancy) const;
+    /** Mode whose region contains x (see SetModeJumpRegions()): 0..K-1, K if no dart does
+     * (or x lies in a gap of a parameter with intervals), K+1 if several do under the
+     * exclusive rule. With z, also its whitened coordinate (left unchanged otherwise).
+     * Uses the parameter indices of GetModeJumpParameters(); K if there are none. */
+    unsigned ClassifyModeJumpPoint(const std::vector<double>& x, std::vector<double>* z = nullptr) const;
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -2438,6 +2590,53 @@ protected:
     /** One interval-jump step for every replica (called once per sweep). */
     void ProposeIntervalJumps();
     void ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase);
+    /** Evaluate the thread-local proposals of the `pending` chains with the MPI protocol
+     * of AcceptOrRejectPoint (`code`: evaluation code per chain) and accept each with the
+     * Metropolis ratio of its tempered target plus log_jacobian[c] (all 0 if empty). For
+     * every chain, in the order of `pending`: done(c, finite, accepted, log ratio; nan
+     * unless finite), then the PT diagnostics of an accepted jump and
+     * MCMCCurrentPointInterface(). */
+    void EvaluateJumpProposals(const std::vector<unsigned>& pending, const std::vector<double>& code,
+                               const std::vector<double>& log_jacobian,
+                               const std::function<void(unsigned, bool, bool, double)>& done);
+    struct ModeJumpPhase {
+        std::string name;
+        unsigned long long sweeps = 0;
+        std::vector<ModeJumpCounts> counts;         // [(slot * K + from) * K + to]
+        std::vector<ModeOccupancyCounts> occupancy; // [slot * (K + 2) + mode]; K: no dart, K + 1: several
+    };
+    struct ModeJumping {
+        bool enabled = false;
+        double probability = 0.1, radius = 0.;
+        std::vector<std::string> names;   // library parameters
+        std::vector<ModeJump> modes;
+        std::vector<ModeJumpIntervals> intervals; // empty, or per parameter (empty: no gaps)
+        ModeJumpRegions regions = kModeJumpExclusive;
+        std::vector<double> log_det;      // per mode: log |det L_k|
+        std::vector<unsigned> parameters; // indices of `names` in this engine
+        std::string output, occupancy_output; // set by SetModeJumpOutput()
+        bool output_set = false;
+        std::string path, occupancy_path;     // resolved at initialization
+        std::vector<ModeJumpPhase> phases;    // current phase last
+        bool active = false;
+    } fModeJumps;
+    /** Check a library; throws std::invalid_argument. Returns log |det L_k| per mode. */
+    static std::vector<double> CheckModeJumpLibrary(const std::vector<std::string>& parameters,
+                                                    const std::vector<ModeJump>& modes, double radius,
+                                                    const std::vector<ModeJumpIntervals>& intervals);
+    /** Indices of the library parameters in this engine; throws std::invalid_argument for
+     * unknown or fixed parameters, and for intervals unlike those of the parameter's
+     * BCDisjointFlatPrior. */
+    std::vector<unsigned> FindModeJumpParameters(const std::vector<std::string>& names,
+                                                 const std::vector<ModeJumpIntervals>& intervals) const;
+    /** Library coordinates y of the library parameters of x; false if one lies in a gap. */
+    bool ModeJumpCoordinates(const std::vector<double>& x, std::vector<double>& y) const;
+    void InitializeModeJumps();
+    void BeginModeJumpPhase(const std::string& phase);
+    void EndModeJumpPhase();
+    /** One mode-jump step for every replica (called once per sweep). */
+    void ProposeModeJumps();
+    void ProposeModeJumpsInPhase(ModeJumpPhase& phase);
     struct GapFillPhase {
         std::string name;
         unsigned long long sweeps = 0;

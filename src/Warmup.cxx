@@ -287,6 +287,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     BeginPTDiagnostics("warmup");
     BeginIntervalJumpPhase("warmup");
     BeginGapFillPhase("warmup");
+    BeginModeJumpPhase("warmup");
     BCLog::OutSummary(Form(" --> Discarding %u settling sweeps with fixed proposals; posterior convergence must be assessed separately.", sweeps));
     while (fMCMCCurrentIteration < static_cast<int>(sweeps)) {
         GetNewPointMetropolis();
@@ -300,6 +301,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     EndPTDiagnostics();
     EndIntervalJumpPhase();
     EndGapFillPhase();
+    EndModeJumpPhase();
     fWarmup.status.settling_complete = true;
     fWarmup.status.stage = "complete";
     if (fWarmup.status.adaptation_efficiency_outliers || fWarmup.status.settling_efficiency_outliers)

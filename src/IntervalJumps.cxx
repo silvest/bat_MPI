@@ -317,7 +317,24 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
             MCMCCurrentPointInterface(x, c, false);
         }
     }
+    EvaluateJumpProposals(pending, code, std::vector<double>(), [&](unsigned c, bool finite, bool accept, double) {
+        IntervalJumpCounts* counts = &phase.counts[size_t(c / group) * npar];
+        for (unsigned i : blocks[c]) {
+            IntervalJumpCounts& n = counts[J.parameters[i]];
+            if (!finite) ++n.nonfinite;
+            if (accept) {
+                ++n.accepted;
+                if (blocks[c].size() > 1) ++n.block_accepted;
+            }
+        }
+    });
+}
+
+void BCEngineMCMC::EvaluateJumpProposals(const std::vector<unsigned>& pending, const std::vector<double>& code,
+        const std::vector<double>& log_jacobian, const std::function<void(unsigned, bool, bool, double)>& done)
+{
     if (pending.empty()) return;
+    const unsigned npar = GetNParameters();
 
     // Evaluate the proposals on the MPI ranks with the protocol of AcceptOrRejectPoint:
     // rank r evaluates the r-th replica of each group; flag 0 means no evaluation.
@@ -345,14 +362,16 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
             ThreadLocalStorage& tls = fMCMCThreadLocalStorage[c];
             ChainState& state = fMCMCStates[c];
             bool finite = false, accept = false;
+            double log_ratio = std::numeric_limits<double>::quiet_NaN();
             if (std::isfinite(values[j])) {
                 UpdateChainIndex(c);
                 double prior, likelihood, probability;
                 GapFillSplit(c, tls.parameters, code[c], values[j], prior, likelihood, probability);
                 finite = std::isfinite(prior) && std::isfinite(likelihood);
-                const double delta = GetParallelTempering()
+                const double delta = (GetParallelTempering()
                     ? (likelihood - state.log_likelihood) / GetChainTemperature(c) + prior - state.log_prior
-                    : probability - state.log_probability;
+                    : probability - state.log_probability) + (log_jacobian.empty() ? 0. : log_jacobian[c]);
+                if (finite) log_ratio = delta;
                 // Always draw for a finite proposal, as AcceptOrRejectPoint does.
                 if (finite && (delta >= 0. || std::log(tls.rng->Rndm()) < delta)) {
                     state.parameters = tls.parameters;
@@ -362,15 +381,7 @@ void BCEngineMCMC::ProposeIntervalJumpsInPhase(IntervalJumpPhase& phase)
                     accept = true;
                 }
             }
-            IntervalJumpCounts* counts = &phase.counts[size_t(c / group) * npar];
-            for (unsigned i : blocks[c]) {
-                IntervalJumpCounts& n = counts[J.parameters[i]];
-                if (!finite) ++n.nonfinite;
-                if (accept) {
-                    ++n.accepted;
-                    if (blocks[c].size() > 1) ++n.block_accepted;
-                }
-            }
+            done(c, finite, accept, log_ratio);
             if (accept) RecordPTDiagnosticJump(c);
             // Every evaluated jump reaches the model, accepted or not, as local proposals do.
             UpdateChainIndex(c);

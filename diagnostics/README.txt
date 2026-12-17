@@ -927,3 +927,164 @@ which fail if the Jacobian is dropped or tempered. config: settings, errors,
 SetPrecision and the version-5 cache round trip.
 CMake exports BAT_HAS_PROPOSAL_TRANSFORMS; bat-config --features reports
 proposal-transforms; BCEngineMCMC.h defines the macro BAT_HAS_PROPOSAL_TRANSFORMS.
+
+Mode jumps between the modes of a library
+-----------------------------------------
+
+  model.SetModeJumps("modes.txt", /*probability=*/0.1);   // library file
+  model.SetModeJumps(names, modes, radius, 0.1);          // or in memory
+  model.SetModeJumpOutput("fit_pt_mode_jumps.csv", "fit_pt_mode_occupancy.csv"); // optional
+
+Tempering, interval jumps and gap filling connect modes only through some
+temperature. When modes differ jointly in many parameters (a block of
+coefficient signs together with continuous parameters that set their scale),
+no rung of a practical ladder may connect them, and every cold chain keeps the
+mode it started in: four PT ladders of a 155-parameter fit kept four different
+sign sectors of 11 coefficients, and different values of three continuous
+parameters, through 80k sweeps with gap filling. The mode-jump move proposes the
+corresponding point of another known mode directly ("darting").
+
+The library names d free parameters S, a radius r and K >= 2 modes, each with a
+center m_k and a lower-triangular Cholesky factor L_k over S. The dart of mode k
+is |z_k(x)| < r, with z_k(x) = L_k^-1 (y(x_S) - m_k), where y is the library
+coordinate: the parameter itself, or, for a parameter whose library entry lists
+the intervals of its BCDisjointFlatPrior, its gap-free coordinate (the allowed
+width below x, as BCDisjointFlatPrior::ToContiguous). That map is a translation
+on each interval, so it has unit Jacobian; mapped points never land in a gap, and
+a mode in which a coefficient takes both signs is one Gaussian in the gap-free
+coordinate, not two pieces around a gap. A state inside a gap (a hot replica
+with gap filling) lies in no dart. Once per sweep, after the
+local moves and interval jumps and before replica exchange, every replica
+attempts a jump with the given probability, in (0, 1). From a state in the dart
+of mode i alone, it draws j != i uniformly and proposes
+
+  y(x'_S) = m_j + L_j z_i(x),   every other parameter unchanged,
+
+accepted with min(1, exp[(logL'-logL)/T + log prior' - log prior] |L_j|/|L_i|),
+|L| the product of the diagonal. States in no dart or in several do not move;
+a proposal outside the limits or the gap-free range, with zero prior (inside a
+gap at gap-filling weight 0) or inside another dart besides j's is rejected
+without evaluation;
+hot replicas inside a filled gap are evaluated with the likelihood alone.
+
+Which states a mode owns (SetModeJumpRegions): with kModeJumpExclusive
+(default) the states in its dart alone, as above; with kModeJumpNearest the
+states in its dart whose |z_k| is smaller than their |z| for every other dart
+containing them. In d dimensions nearly every point of a mode lies at |z| close
+to sqrt(d), so a dart that holds a mode (r^2 near the chi-square quantile)
+overlaps the darts of modes only a few widths away; in the 155-parameter CH fit
+the exclusive rule left up to 99% of a mode's samples in several darts, the
+nearest rule assigned 74-100% of them to their own mode. A proposal must then
+land in the region of j, and the log reports which rule is used.
+
+Detailed balance holds for every library: the map keeps z, so it maps dart i
+onto dart j and the map from j back to i inverts it; keeping only proposals
+that lie in dart j alone makes it a bijection between the parts of the two darts
+that lie in no other dart; the target mode is drawn uniformly both ways; and the
+Jacobian |L_j|/|L_i| enters the ratio. The nearest rule is another partition
+of the darts into disjoint regions, and the same argument applies. The library
+sets only the efficiency.
+For a Gaussian mode with the exact center and factor, a jump from i to j is
+accepted with min(1, (w_j/w_i)^(1/T) (|L_j|/|L_i|)^(1-1/T)) for mode weights w,
+whatever z is. Shapes that differ from the posterior lower the acceptance; a
+mode missing from the library is reached only by the other moves.
+
+The library file is plain text (BCEngineMCMC::ReadModeJumpLibrary):
+
+  BAT_MODE_JUMPS 1      (or 2)
+  PARAMETERS d          then d lines, each a parameter name in double quotes;
+                        in version 2 followed by n >= 0 and the n intervals
+                        a1 b1 ... an bn of a parameter described in its
+                        gap-free coordinate (n = 0: the parameter itself)
+  RADIUS r
+  MODES K               then K blocks of
+  MODE "label"          one line with the d center values, and d lines with
+                        row i of L (0-based): its first i + 1 entries
+  END
+
+build_mode_library.py writes it from earlier production samples: modes are the
+groups of samples with the same sign pattern of --sectors parameters (and/or the
+same chain, --by-chain) with at least --min-samples samples; each gets the
+sample mean and the Cholesky factor of the sample covariance of --parameters;
+the radius holds --coverage of every mode's own samples. Chains that mixed
+poorly within a mode underestimate its widths: --shrink blends each covariance
+with the pooled within-mode one, --inflate widens every factor. The report gives
+each mode's samples, chains and log |L|, the samples in no dart or several, and
+the share of mapped points that stay within the limits (and outside a sign gap,
+--forbid LO,HI, of the --forbid-parameters: by default the --sectors).
+
+Sample covariances need many independent samples per mode. In a fit with many
+parameters and poor mixing within each mode they are rank-deficient and miss
+most widths: with about ten independent samples per mode, a 155-parameter CH
+fit gave darts that held 2% of held-out samples of their own mode, and no jump
+was accepted at T = 1. build_hessian_library.py builds each mode from the
+curvature of the log posterior at one point of the mode instead, in two steps.
+"points" writes one interior point per mode (the sign-pattern groups of
+--sectors, as above) as a CSV file for HEPfit's HessianPoints option
+(ComputeHessianOnly true), which computes the gradient and Hessian at each
+point and writes them to HessianPointsResults<JobTag>.txt. "library" combines
+each Hessian H with the flat priors, which it does not see: a flat prior of
+width w becomes a Gaussian of variance w^2/12 around its center c (precisions
+D), giving the precision P = H+ + D and the center P^-1 (H+ x + g+ + D c), with
+H+ the positive part of H and g+ the gradient along it (a Newton step only where
+the expansion curves). Parameters with disjoint flat intervals are described in
+their gap-free coordinate (library version 2), with the whole gap-free range as
+their support in a mode whose samples take values in several intervals
+(--span-fraction), and the interval of the point otherwise. The radius is the
+chi-square quantile --coverage for d degrees of freedom. The report compares
+each mode with its own samples (mean squared whitened norm per dimension, near 1
+for a matching shape; share in its own dart) and maps samples to the other
+modes (share inside the prior supports, and alone in the target dart).
+
+The parameters must exist and be free (checked when configured, if they exist,
+and again at MCMC initialization). Disabled by default (DisableModeJumps()): no
+random numbers, evaluations or files change. Jump statistics are kept apart from
+the local-move efficiencies; MCMCCurrentPointInterface() is called for every
+jump with a proposal, accepted or not; accepted jumps count as local changes in
+the PT region diagnostics. SetPrecision(other) copies the library and the
+probability and finds the parameters in the destination; once sampling has
+started it refuses a different library (the counters are sized by it).
+
+Statistics: <prefix>pt_mode_jumps.csv and <prefix>pt_mode_occupancy.csv by
+default with PT diagnostics (or the files given to SetModeJumpOutput; an empty
+name skips a file), rewritten at every PT diagnostics checkpoint (every 1000
+sweeps otherwise) and at the end of each phase:
+
+  phase,sweeps,temperature_index,temperature,from_mode,from_label,to_mode,
+  to_label,attempts,accepted,acceptance_rate,invalid_proposals,
+  nonfinite_evaluations,log_jacobian,mean_log_ratio,max_log_ratio
+
+one row per phase, temperature slot (summed over ladders) and ordered pair of
+modes, and
+
+  phase,sweeps,temperature_index,temperature,mode,label,replica_sweeps,
+  fraction,attempts,accepted
+
+one row per phase, slot and mode, then mode -1 ("none": in no dart) and -2
+("several"). Every replica is classified at every sweep, before the jump step;
+attempts are the sweeps that tried a jump from there (from "none" or "several"
+they do not move). log_jacobian is log|L_to| - log|L_from|; mean_log_ratio and
+max_log_ratio summarize the log Metropolis ratio (tempered target ratio plus
+log_jacobian) over the proposals evaluated with a finite result (nan without
+one). Both tell how far rejected jumps are from acceptance: a mean far below 0
+with a maximum near 0 points to the library's shapes, a maximum far below 0 to
+parameters outside the library that differ between the modes, or to wrong
+centers. GetModeJumpStatistics(phase) and GetModeOccupancy(phase)
+return the same counters. The log reports the acceptance and the T = 1
+occupancy at the end of each phase.
+
+CMake exports BAT_HAS_MODE_JUMPS; bat-config --features reports mode-jumps;
+BCEngineMCMC.h defines the macro BAT_HAS_MODE_JUMPS. ModeJump_* tests use a
+mixture of three Gaussians in three parameters with weights 0.6, 0.3, 0.1 and
+different covariances, at least ten widths apart, so that factorized local
+moves never leave a mode; at temperature T the mode masses are proportional to
+w_k^(1/T) |L_k|^(1-1/T). All chains start in mode 0. plain: no chain leaves it;
+jump (exact library) and pt (temperatures 1, 2, 4, staged warmup, CSVs): every
+cold chain reaches the exact masses, and every ordered pair at every temperature
+is accepted at the rate predicted above; rough: shifted, widened and rotated
+modes, a mode without mass, a dart overlapping a mode's tail and a dart beyond
+the limits still give the exact masses; config: validation, library files
+(round trip, quoting, malformed input), classification, a parameter fixed
+after configuration, SetPrecision, and switching the move off reproduces the
+chain exactly. jump, rough and pt also check one MCMCCurrentPointInterface()
+call per local proposal and per jump with a proposal.

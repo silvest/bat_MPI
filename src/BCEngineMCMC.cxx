@@ -224,6 +224,14 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fGapFill.path.clear();
     fGapFill.phases.clear();
     fGapFill.active = false;
+    fModeJumps = other.fModeJumps;
+    fModeJumps.output.clear();
+    fModeJumps.occupancy_output.clear();
+    fModeJumps.output_set = false;
+    fModeJumps.path.clear();
+    fModeJumps.occupancy_path.clear();
+    fModeJumps.phases.clear();
+    fModeJumps.active = false;
     fProposalTransformNames = other.fProposalTransformNames;
     fProposalTransforms = other.fProposalTransforms;
     fProposalCache = other.fProposalCache;
@@ -271,6 +279,14 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
     fGapFill.path.clear();
     fGapFill.phases.clear();
     fGapFill.active = false;
+    fModeJumps = other.fModeJumps;
+    fModeJumps.output.clear();
+    fModeJumps.occupancy_output.clear();
+    fModeJumps.output_set = false;
+    fModeJumps.path.clear();
+    fModeJumps.occupancy_path.clear();
+    fModeJumps.phases.clear();
+    fModeJumps.active = false;
     fProposalTransformNames = other.fProposalTransformNames;
     fProposalTransforms = other.fProposalTransforms;
         fProposalCache = other.fProposalCache;
@@ -504,11 +520,28 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     std::vector<std::vector<std::pair<double, double> > > gap_intervals;
     if (!other.fGapFill.weights.empty() && GetNParameters())
         FindGapFillParameters(other.fGapFill.names, gap_parameters, gap_intervals);
+    // Mode jumps: likewise resolve the copied library in this engine first. A running
+    // phase sizes its counters by the number of modes, so the library cannot change
+    // once sampling has started.
+    std::vector<unsigned> mode_parameters;
+    if (other.fModeJumps.enabled && GetNParameters())
+        mode_parameters = FindModeJumpParameters(other.fModeJumps.names, other.fModeJumps.intervals);
     if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty()) {
         if (other.fGapFill.weights != fGapFill.weights || gap_parameters != fGapFill.parameters ||
             gap_intervals != fGapFill.intervals)
             throw std::logic_error("SetPrecision: cannot change the gap-filling settings of an engine that has "
                                    "started sampling; copy them before MCMC initialization");
+        const auto same_modes = [](const std::vector<ModeJump>& a, const std::vector<ModeJump>& b) {
+            if (a.size() != b.size()) return false;
+            for (size_t k = 0; k < a.size(); ++k)
+                if (a[k].label != b[k].label || a[k].mean != b[k].mean || a[k].cholesky != b[k].cholesky) return false;
+            return true;
+        };
+        if (other.fModeJumps.enabled != fModeJumps.enabled || other.fModeJumps.names != fModeJumps.names ||
+            other.fModeJumps.radius != fModeJumps.radius || !same_modes(other.fModeJumps.modes, fModeJumps.modes) ||
+            other.fModeJumps.intervals != fModeJumps.intervals || other.fModeJumps.regions != fModeJumps.regions)
+            throw std::logic_error("SetPrecision: cannot change the mode-jump library of an engine that has "
+                                   "started sampling; copy it before MCMC initialization");
         if (other.fProposalTransformNames != fProposalTransformNames)
             throw std::logic_error("SetPrecision: cannot change the proposal transforms of an engine that has "
                                    "started sampling; copy them before MCMC initialization");
@@ -556,6 +589,16 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fGapFill.names = other.fGapFill.names;
     fGapFill.parameters.swap(gap_parameters);
     fGapFill.intervals.swap(gap_intervals);
+    // Mode jumps: copy the library and probability, with the indices found above.
+    fModeJumps.enabled = other.fModeJumps.enabled;
+    fModeJumps.probability = other.fModeJumps.probability;
+    fModeJumps.radius = other.fModeJumps.radius;
+    fModeJumps.names = other.fModeJumps.names;
+    fModeJumps.modes = other.fModeJumps.modes;
+    fModeJumps.intervals = other.fModeJumps.intervals;
+    fModeJumps.regions = other.fModeJumps.regions;
+    fModeJumps.log_det = other.fModeJumps.log_det;
+    fModeJumps.parameters.swap(mode_parameters);
     // Proposal transforms: by name, resolved again at MCMC initialization.
     fProposalTransformNames = other.fProposalTransformNames;
     fProposalCache = other.fProposalCache;
@@ -2445,6 +2488,8 @@ bool BCEngineMCMC::GetNewPointMetropolis()
     // Optional jumps between prior intervals; their statistics are kept apart from
     // the local-move efficiencies that drive scale adaptation.
     ProposeIntervalJumps();
+    // Optional jumps between the modes of a library, likewise kept apart.
+    ProposeModeJumps();
 
     for (unsigned c = 0; c < fMCMCNChains; ++c)
         fMCMCStatistics[c].n_samples_efficiency += 1;
@@ -2659,6 +2704,7 @@ bool BCEngineMCMC::MetropolisPreRun()
     BeginPTDiagnostics("prerun");
     BeginIntervalJumpPhase("prerun");
     BeginGapFillPhase("prerun");
+    BeginModeJumpPhase("prerun");
 
     unsigned nIterationsPreRunCheck = fMCMCNIterationsPreRunCheck;
 
@@ -2986,6 +3032,7 @@ bool BCEngineMCMC::MetropolisPreRun()
     EndPTDiagnostics();
     EndIntervalJumpPhase();
     EndGapFillPhase();
+    EndModeJumpPhase();
     fRValueHistoryBase = RValueHistory();
     fWarmup.status.adaptation_complete = true;
     fWarmup.status.stop_reason = staged ? "adaptation_budget_exhausted" :
@@ -3208,6 +3255,7 @@ bool BCEngineMCMC::Metropolis()
     BeginPTDiagnostics("production");
     BeginIntervalJumpPhase("production");
     BeginGapFillPhase("production");
+    BeginModeJumpPhase("production");
 
     BCLog::OutSummary(Form(" --> Perform MCMC run with %i chains, each with %i iterations.", fMCMCNChains, fMCMCNIterationsRun));
 
@@ -3247,6 +3295,7 @@ bool BCEngineMCMC::Metropolis()
     EndPTDiagnostics();
     EndIntervalJumpPhase();
     EndGapFillPhase();
+    EndModeJumpPhase();
     BCLog::OutSummary(Form(" --> Markov chains ran for %i iterations.", fMCMCNIterationsRun));
 
     // reset total stats
@@ -3473,6 +3522,7 @@ void BCEngineMCMC::MCMCInitialize()
     InitializeIntervalJumps();
     InitializeGapFill();
     InitializeProposalTransforms();
+    InitializeModeJumps();
     fProposalCache.loaded = false;
     fProposalCache.optimized_ladder = false;
     fProposalCache.prior_factorized_updates = 0;
