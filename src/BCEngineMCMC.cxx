@@ -1568,6 +1568,15 @@ void BCEngineMCMC::Remarginalize(bool autorange)
     for (unsigned n = 0; n < fMCMCTree->GetEntries(); ++n) {
         fMCMCTree->GetEntry(n);
 
+        // A tree from a linear run can contain endpoints. Even an earlier row
+        // would put an infinity into the covariance used for continuation.
+        const unsigned bound = FindProposalTransformBound(fMCMCTree_State.parameters);
+        if (bound < GetNParameters())
+            throw std::runtime_error(Form("BCEngineMCMC::Remarginalize : entry %u, chain %u, parameter '%s' = %g "
+                                          "has a nonfinite proposal coordinate",
+                                          n, fMCMCTree_Chain, GetParameter(bound).GetName().c_str(),
+                                          fMCMCTree_State.parameters[bound]));
+
         fMCMCStates[fMCMCTree_Chain] = fMCMCTree_State;
 
         fMCMCCurrentIteration = fMCMCStates[fMCMCTree_Chain].iteration;
@@ -2171,6 +2180,11 @@ void BCEngineMCMC::InitializeFromProposalFunction()
                 (GetParameter(p).Fixed() && positions[c][p] != GetParameter(p).GetFixedValue()))
                 fail("saved starting position is outside the current domain");
         }
+        // Reject singular coordinates before changing the ladder, warmup or chain states.
+        const unsigned bound = FindProposalTransformBound(positions[c]);
+        if (bound < n)
+            fail("saved starting position for chain " + std::to_string(c) + ", parameter '" +
+                 GetParameter(bound).GetName() + "' has a nonfinite proposal coordinate");
     }
     RValueHistory r_history;
     // Version 5 has the R-value history only if the run that saved it had one.

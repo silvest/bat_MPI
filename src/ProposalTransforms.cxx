@@ -135,8 +135,17 @@ unsigned BCEngineMCMC::FindProposalTransformBound(const std::vector<double>& x) 
 double BCEngineMCMC::ProposalTransformWidth(unsigned parameter) const
 {
     const BCParameter& par = GetParameter(parameter);
-    const double lo = par.GetLowerLimit(), w = par.GetRangeWidth();
-    return ToProposalTransform(parameter, lo + 0.99 * w) - ToProposalTransform(parameter, lo + 0.01 * w);
+    // Work with fractions of the range: rounding the quantiles to x can put them on a bound.
+    switch (GetResolvedProposalTransform(parameter)) {
+        case kProposalLog: {
+            const double hi = par.GetUpperLimit(), span = par.GetRangeWidth() / hi;
+            return std::log1p(0.98 * span / (par.GetLowerLimit() / hi + 0.01 * span));
+        }
+        case kProposalLogit:
+            return 2. * std::log(99.);
+        default:
+            return 0.98 * par.GetRangeWidth();
+    }
 }
 
 double BCEngineMCMC::ProposalTransformVariance(unsigned parameter) const
@@ -145,13 +154,17 @@ double BCEngineMCMC::ProposalTransformVariance(unsigned parameter) const
     const double a = par.GetLowerLimit(), b = par.GetUpperLimit();
     switch (GetResolvedProposalTransform(parameter)) {
         case kProposalLog: {
-            // E[log x] and E[log^2 x] for x flat on [a, b]; x log x -> 0 as x -> 0.
-            const auto F1 = [](double x) { return x > 0. ? x * std::log(x) - x : 0.; };
-            const auto F2 = [](double x) {
-                return x > 0. ? x * std::log(x) * std::log(x) - 2. * x * std::log(x) + 2. * x : 0.;
-            };
-            const double m1 = (F1(b) - F1(a)) / (b - a), m2 = (F2(b) - F2(a)) / (b - a);
-            return std::max(m2 - m1 * m1, 0.);
+            // For x uniform on [a, b], Var(log x) = 1 - r * (log(r) / (1 - r))^2.
+            const double r = a / b;
+            if (r == 0.)
+                return 1.; // includes a / b underflow
+            if (r > 0.9) {
+                // Near r = 1 the subtraction loses precision. Expand in log(b/a) through order 8.
+                const double t = std::log1p((b - a) / a), z = t * t;
+                return z * (1. / 12. - z * (1. / 240. - z * (1. / 6048. - z / 172800.)));
+            }
+            const double s = std::log(r) / (1. - r);
+            return 1. - r * s * s;
         }
         case kProposalLogit:
             return M_PI * M_PI / 3.; // the standard logistic distribution
