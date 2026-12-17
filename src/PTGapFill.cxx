@@ -241,6 +241,11 @@ double BCEngineMCMC::GapFillPriorShift(const std::vector<double>& x, unsigned fr
 void BCEngineMCMC::EvaluateInitialPoint(unsigned chain)
 {
     ThreadLocalStorage& s = fMCMCThreadLocalStorage[chain];
+    // A random start on a bound of a transformed coordinate is drawn again.
+    if (FindProposalTransformBound(s.parameters) < GetNParameters()) {
+        s.log_prior = s.log_likelihood = s.log_probability = -std::numeric_limits<double>::infinity();
+        return;
+    }
     const double code = GapFillEvaluationCode(chain, s.parameters);
     if (code == 1.) {
         LogEval(s.parameters);

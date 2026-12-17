@@ -224,6 +224,8 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fGapFill.path.clear();
     fGapFill.phases.clear();
     fGapFill.active = false;
+    fProposalTransformNames = other.fProposalTransformNames;
+    fProposalTransforms = other.fProposalTransforms;
     fProposalCache = other.fProposalCache;
     fProposalScaleUpdates = other.fProposalScaleUpdates;
     fRValueHistory = other.fRValueHistory;
@@ -269,6 +271,8 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
     fGapFill.path.clear();
     fGapFill.phases.clear();
     fGapFill.active = false;
+    fProposalTransformNames = other.fProposalTransformNames;
+    fProposalTransforms = other.fProposalTransforms;
         fProposalCache = other.fProposalCache;
         fProposalScaleUpdates = other.fProposalScaleUpdates;
         fRValueHistory = other.fRValueHistory;
@@ -505,6 +509,9 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
             gap_intervals != fGapFill.intervals)
             throw std::logic_error("SetPrecision: cannot change the gap-filling settings of an engine that has "
                                    "started sampling; copy them before MCMC initialization");
+        if (other.fProposalTransformNames != fProposalTransformNames)
+            throw std::logic_error("SetPrecision: cannot change the proposal transforms of an engine that has "
+                                   "started sampling; copy them before MCMC initialization");
         // The weights belong to temperature indices and the cached log priors to replica
         // slots: the copied ladder must keep every slot at its temperature index (same
         // number of temperatures and of replicas), else a hot state inside a gap could
@@ -549,6 +556,8 @@ void BCEngineMCMC::SetPrecision(const BCEngineMCMC& other)
     fGapFill.names = other.fGapFill.names;
     fGapFill.parameters.swap(gap_parameters);
     fGapFill.intervals.swap(gap_intervals);
+    // Proposal transforms: by name, resolved again at MCMC initialization.
+    fProposalTransformNames = other.fProposalTransformNames;
     fProposalCache = other.fProposalCache;
     fMCMCNLag                             = other.fMCMCNLag;
     fMCMCNIterationsPreRunMin             = other.fMCMCNIterationsPreRunMin;
@@ -1712,6 +1721,11 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned chain, std::vector<double
                 const std::pair<double, double> range = GetContiguousProposalRange(i);
                 within &= range.first <= u && u <= range.second;
                 x[i] = prior->FromContiguous(u);
+            } else if (GetResolvedProposalTransform(i) != kProposalLinear) {
+                // Step in t(x); the acceptance adds the Jacobian (ProposalLogJacobian).
+                double moved = x[i];
+                within &= FromProposalTransform(i, ToProposalTransform(i, x[i]) + y[I] * scale, moved);
+                x[i] = moved;
             } else
                 x[i] += y[I] * scale;
             ++I;
@@ -1743,6 +1757,12 @@ bool BCEngineMCMC::GetProposalPointMetropolis(unsigned ichain, unsigned ipar, st
         const double u = prior->ToContiguous(x[ipar]) + proposal * (range.second - range.first);
         x[ipar] = prior->FromContiguous(u);
         return range.first <= u && u <= range.second && GetParameter(ipar).IsWithinLimits(x[ipar]);
+    }
+
+    if (GetResolvedProposalTransform(ipar) != kProposalLinear) {
+        // Step in t(x), in units of the width of t over the central 98% of the limits.
+        const double t = ToProposalTransform(ipar, x[ipar]) + proposal * ProposalTransformWidth(ipar);
+        return FromProposalTransform(ipar, t, x[ipar]);
     }
 
     // modify the parameter under study
@@ -1801,7 +1821,7 @@ bool BCEngineMCMC::HasContiguousProposals() const
 void BCEngineMCMC::UpdateChainStatistics(unsigned chain)
 {
     Statistics& posterior = fMCMCStatistics.at(chain);
-    if (HasContiguousProposals()) {
+    if (HasProposalCoordinates()) {
         if (fMCMCProposalStatistics.size() != fMCMCStatistics.size())
             fMCMCProposalStatistics.assign(fMCMCStatistics.size(), Statistics(GetNParameters(), 0));
         Statistics& proposal = fMCMCProposalStatistics[chain];
@@ -1814,6 +1834,8 @@ void BCEngineMCMC::UpdateChainStatistics(unsigned chain)
         for (unsigned p = 0; p < GetNParameters(); ++p)
             if (const BCDisjointFlatPrior* prior = GetChainContiguousProposalPrior(chain, p))
                 state.parameters[p] = prior->ToContiguous(state.parameters[p]);
+            else if (GetResolvedProposalTransform(p) != kProposalLinear)
+                state.parameters[p] = ToProposalTransform(p, state.parameters[p]);
         proposal.Update(state);
     }
     posterior.Update(fMCMCStates[chain]);
@@ -1823,7 +1845,7 @@ void BCEngineMCMC::UpdateChainStatistics(unsigned chain)
 const std::vector<std::vector<double> >& BCEngineMCMC::GetProposalCoordinateCovariance(unsigned chain) const
 {
     const Statistics& posterior = fMCMCStatistics.at(chain);
-    if (chain < fMCMCProposalStatistics.size() && HasContiguousProposals()) {
+    if (chain < fMCMCProposalStatistics.size() && HasProposalCoordinates()) {
         const Statistics& proposal = fMCMCProposalStatistics[chain];
         // Parameter indices of the posterior covariance are the same (observables follow them).
         if (proposal.n_samples == posterior.n_samples && proposal.mean.size() == GetNParameters())
@@ -1901,13 +1923,23 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
         const bool optimized = fProposalCache.optimized_ladder;
         const auto factorized_updates = fProposalCache.prior_factorized_updates + fProposalScaleUpdates.factorized;
         const auto joint_updates = fProposalCache.prior_joint_updates + fProposalScaleUpdates.joint;
-        const unsigned version = fRValueHistory.samples ? 4 :
+        // Version 5 records the proposal transforms, which the covariance is learnt in.
+        std::vector<unsigned> transformed;
+        for (unsigned p = 0; p < fProposalTransforms.size(); ++p)
+            if (fProposalTransforms[p] != kProposalLinear) transformed.push_back(p);
+        const unsigned version = !transformed.empty() ? 5 : fRValueHistory.samples ? 4 :
             ((factorized_updates || joint_updates) ? 3 : (optimized ? 2 : 1));
         out << "BAT_MPI_PROPOSAL " << version << '\n' << n << ' ' << d << ' ' << GetNChains() << ' '
             << fMCMCProposeMultivariate << ' ' << fMCMCProposalFunctionDof << ' '
             << fMultivariateCovarianceUpdates << '\n';
         if (version >= 3)
             out << "ADAPTATION " << factorized_updates << ' ' << joint_updates << ' ' << optimized << '\n';
+        if (version == 5) {
+            out << "TRANSFORMS " << transformed.size();
+            for (unsigned p : transformed)
+                out << ' ' << p << ' ' << (fProposalTransforms[p] == kProposalLog ? "log" : "logit");
+            out << '\n';
+        }
         if (optimized) {
             out << "PT_LADDER " << GetNColdChains() << ' ' << fPT.temperatures.size();
             for (double temperature : fPT.temperatures) out << ' ' << temperature;
@@ -1937,7 +1969,7 @@ void BCEngineMCMC::SaveProposalFunction(const std::string& filename) const
             for (double value : fMCMCStates[c].parameters) out << value << ' ';
             out << '\n';
         }
-        if (version == 4) {
+        if (fRValueHistory.samples) {
             out << "RVALUE_HISTORY " << GetNColdChains() << ' ' << fRValueHistory.samples << ' '
                 << fRValueHistory.correct_for_sampling_variability << '\n';
             for (unsigned c = 0; c < GetNColdChains(); ++c) {
@@ -1968,7 +2000,7 @@ void BCEngineMCMC::InitializeFromProposalFunction()
     std::string magic;
     unsigned version = 0, n = 0, d = 0, chains = 0, multivariate = 0, updates = 0;
     double dof = 0.;
-    if (!(in >> magic >> version) || magic != "BAT_MPI_PROPOSAL" || version < 1 || version > 4)
+    if (!(in >> magic >> version) || magic != "BAT_MPI_PROPOSAL" || version < 1 || version > 5)
         fail("missing file or unsupported format/version");
     if (!(in >> n >> d >> chains >> multivariate >> dof >> std::ws) || in.peek() == '-' || !(in >> updates) ||
         !std::isfinite(dof))
@@ -1988,6 +2020,34 @@ void BCEngineMCMC::InitializeFromProposalFunction()
             !(in >> factorized_updates >> std::ws) || in.peek() == '-' ||
             !(in >> joint_updates >> optimized) || (!multivariate && joint_updates))
             fail("invalid adaptation history");
+    }
+    // The covariance and scales were learnt in the proposal coordinates of the run that
+    // saved them: load them only into a run with the same transforms.
+    InitializeProposalTransforms();
+    {
+        std::vector<ProposalTransform> saved(n, kProposalLinear);
+        if (version == 5) {
+            std::string marker;
+            unsigned count = 0;
+            if (!(in >> marker >> count) || marker != "TRANSFORMS" || !count || count > n)
+                fail("invalid proposal transforms record");
+            for (unsigned k = 0; k < count; ++k) {
+                unsigned p = 0;
+                std::string kind;
+                if (!(in >> p >> kind) || p >= n || saved[p] != kProposalLinear || (kind != "log" && kind != "logit"))
+                    fail("invalid proposal transforms record");
+                saved[p] = kind == "log" ? kProposalLog : kProposalLogit;
+            }
+        }
+        for (unsigned p = 0; p < n; ++p)
+            if (saved[p] != GetResolvedProposalTransform(p)) {
+                const auto name = [](ProposalTransform t) {
+                    return std::string(t == kProposalLog ? "log" : t == kProposalLogit ? "logit" : "linear");
+                };
+                fail("parameter '" + (p < GetNParameters() ? GetParameter(p).GetName() : std::to_string(p)) +
+                     "' was proposed in the " + name(saved[p]) + " coordinate, this run proposes it in the " +
+                     name(GetResolvedProposalTransform(p)) + " one (SetProposalTransform)");
+            }
     }
     std::vector<double> temperatures = fPT.temperatures;
     if (optimized) {
@@ -2070,10 +2130,14 @@ void BCEngineMCMC::InitializeFromProposalFunction()
         }
     }
     RValueHistory r_history;
-    if (version == 4) {
-        std::string marker;
+    // Version 5 has the R-value history only if the run that saved it had one.
+    std::string next;
+    if (version == 5 && !(in >> next))
+        fail("missing END marker or trailing data");
+    if (version == 4 || next == "RVALUE_HISTORY") {
+        std::string marker = next;
         unsigned cold_slots = 0;
-        if (!(in >> marker >> cold_slots >> std::ws) || marker != "RVALUE_HISTORY" ||
+        if ((marker.empty() && !(in >> marker)) || !(in >> cold_slots >> std::ws) || marker != "RVALUE_HISTORY" ||
             cold_slots < 2 || cold_slots != GetNColdChains() || in.peek() == '-' ||
             !(in >> r_history.samples >> r_history.correct_for_sampling_variability) || !r_history.samples)
             fail("invalid cold-chain R-value history header");
@@ -2100,8 +2164,8 @@ void BCEngineMCMC::InitializeFromProposalFunction()
     } else if (fProposalCache.resume_rvalue_history) {
         fail("ResumeRValueHistory requires saved cold-chain R-value moments; this cache has none");
     }
-    std::string end, extra;
-    if (!(in >> end) || end != "END" || (in >> extra)) fail("missing END marker or trailing data");
+    std::string end = version == 5 && next != "RVALUE_HISTORY" ? next : std::string(), extra;
+    if ((end.empty() && !(in >> end)) || end != "END" || (in >> extra)) fail("missing END marker or trailing data");
 
     // Saved positions are initial guesses only. Evaluate the current likelihood
     // and priors. Convergence decisions and production statistics start fresh.
@@ -2314,9 +2378,12 @@ bool BCEngineMCMC::AcceptOrRejectPoint(unsigned parameter)
                 double prior, likelihood, probability;
                 GapFillSplit(c, tls.parameters, code[j], values[j], prior, likelihood, probability);
                 const ChainState& old = fMCMCStates[c];
-                const double delta = GetParallelTempering()
+                double delta = GetParallelTempering()
                     ? (likelihood - old.log_likelihood) / GetChainTemperature(c) + prior - old.log_prior
                     : probability - old.log_probability;
+                // A step symmetric in t(x) is not symmetric in x: add log(dx/dt) at x' minus at x.
+                if (!fProposalTransforms.empty())
+                    delta += ProposalLogJacobian(tls.parameters) - ProposalLogJacobian(old.parameters);
                 if (std::isfinite(prior) && std::isfinite(likelihood) &&
                     (delta >= 0. || std::log(tls.rng->Rndm()) < delta)) {
                     tls.log_probability = probability;
@@ -2489,6 +2556,9 @@ void BCEngineMCMC::InitializeProposalCovariances()
                     // Flat on the gap-free coordinate the proposal steps in, within the limits.
                     const std::pair<double, double> range = GetContiguousProposalRange(i);
                     S0[k][k] = (range.second - range.first) * (range.second - range.first) / 12;
+                } else if (GetResolvedProposalTransform(i) != kProposalLinear) {
+                    // The variance of t for x flat between the limits.
+                    S0[k][k] = ProposalTransformVariance(i);
                 } else if (GetParameter(i).GetPrior() != NULL) {
                     S0[k][k] = GetParameter(i).GetPriorVariance();
                     if (!std::isfinite(S0[k][k]))
@@ -3402,6 +3472,7 @@ void BCEngineMCMC::MCMCInitialize()
     ClearRValueHistory();
     InitializeIntervalJumps();
     InitializeGapFill();
+    InitializeProposalTransforms();
     fProposalCache.loaded = false;
     fProposalCache.optimized_ladder = false;
     fProposalCache.prior_factorized_updates = 0;
@@ -3498,6 +3569,13 @@ void BCEngineMCMC::MCMCInitialize()
                     BCLog::OutDebug(Form("Initial point of chain %d", c));
                     PrintParameters(fMCMCThreadLocalStorage[c].parameters, BCLog::OutDebug);
                     throw std::runtime_error("BCEngineMCMC::MCMCInitialize : User-defined initial point is out of bounds.");
+                } else if (FindProposalTransformBound(fMCMCThreadLocalStorage[c].parameters) < GetNParameters()) {
+                    // A state at t = -inf or +inf could never move.
+                    const unsigned p = FindProposalTransformBound(fMCMCThreadLocalStorage[c].parameters);
+                    throw std::runtime_error(Form("BCEngineMCMC::MCMCInitialize : chain %u starts with parameter '%s' = %g, "
+                                                  "on a bound of its %s proposal coordinate; start it inside the limits",
+                                                  c, GetParameter(p).GetName().data(), fMCMCThreadLocalStorage[c].parameters[p],
+                                                  GetResolvedProposalTransform(p) == kProposalLog ? "log" : "logit"));
                 } else {
                     UpdateChainIndex(c);
                     EvaluateInitialPoint(c);
