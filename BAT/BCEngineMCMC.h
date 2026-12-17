@@ -37,6 +37,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -58,6 +59,10 @@ class BCDisjointFlatPrior;
 /** Defined when BCEngineMCMC can fill the gaps of disjoint flat priors in hot
  * parallel-tempering replicas (SetPTGapFill). */
 #define BAT_HAS_PT_GAP_FILL 1
+
+/** Defined when BCEngineMCMC offers local proposals in log or logit coordinates
+ * (SetProposalTransform). */
+#define BAT_HAS_PROPOSAL_TRANSFORMS 1
 
 // ---------------------------------------------------------
 
@@ -526,6 +531,40 @@ public:
     std::vector<GapFillCounts> GetPTGapFillStatistics(const std::string& phase) const;
     /** Write the statistics CSV described at SetPTGapFillOutput(). */
     void WritePTGapFillStatistics(const std::string& filename) const;
+    /** Coordinate in which the local proposals step along a parameter (SetProposalTransform). */
+    enum ProposalTransform {
+        kProposalLinear, ///< the parameter itself (default)
+        kProposalLog,    ///< t = log x; needs a lower limit >= 0
+        kProposalLogit   ///< t = log((x - lo)/(hi - x)), lo and hi the parameter's limits
+    };
+    /** Make the local Metropolis proposals of a free parameter step in t(x) rather than in x.
+     *
+     * Both kinds of proposal step in t: the multivariate proposal draws t' = t + L z, the
+     * factorized one t' = t + s r w, with w the width of t over the central 98% of the
+     * limits. A step that is symmetric in t is not symmetric in x, so the acceptance
+     * includes the Jacobian: min(1, [pi(x')/pi(x)] J(x')/J(x)), J = dx/dt (x for log,
+     * (x - lo)(hi - x)/(hi - lo) for logit); with parallel tempering only the likelihood
+     * is tempered, never J. The target, every sample, statistic and output stay in x:
+     * only the moves change. The adapted covariance of the multivariate proposal is
+     * learnt in t, so that it follows where the parameter piles up: logit makes a bound
+     * unreachable (t = +-inf), which helps a posterior pressed against it; log turns a
+     * product of positive parameters into a sum. A proposal whose x leaves the limits,
+     * or rounds onto a logit bound, is rejected without evaluation.
+     *
+     * Not for parameters with a BCDisjointFlatPrior (they step in their gap-free
+     * coordinate). Interval jumps, gap filling and replica exchanges do not move
+     * transformed parameters, or move whole states, and are unaffected. A proposal
+     * cache (SaveProposalFunction) records the transforms and is loaded only by a run
+     * with the same ones. kProposalLinear removes a transform. Parameters are named, as
+     * their names are when the MCMC starts; the names and the kinds are checked then (a
+     * fixed parameter is ignored). Configure before MCMC initialization. SetPrecision()
+     * copies the transforms, but refuses to change them on an engine that has started
+     * sampling. */
+    void SetProposalTransform(const std::string& parameter, ProposalTransform transform);
+    /** The transform of a parameter, by name. */
+    ProposalTransform GetProposalTransform(const std::string& parameter) const;
+    /** All transforms that are not linear, by parameter name. */
+    const std::map<std::string, ProposalTransform>& GetProposalTransforms() const { return fProposalTransformNames; }
     const std::vector<unsigned long long>& GetSwapAttempts() const { return fPT.attempts; }
     const std::vector<unsigned long long>& GetSwapAccepts() const { return fPT.accepts; }
     /** Main-run swap statistics, aggregated over independent ladders. */
@@ -1710,6 +1749,48 @@ public:
     bool HasContiguousProposals() const;
 
     /**
+     * Whether any free parameter is proposed in a coordinate other than itself: gap-free
+     * (disjoint flat prior) or transformed (SetProposalTransform). */
+    bool HasProposalCoordinates() const;
+
+    /**
+     * Transform of a parameter as resolved at the last MCMC initialization
+     * (kProposalLinear for none, and for fixed parameters). */
+    ProposalTransform GetResolvedProposalTransform(unsigned parameter) const;
+
+    /**
+     * Resolve the transforms of SetProposalTransform() to parameter indices and check
+     * them: at MCMC initialization and before a proposal cache is read. */
+    void InitializeProposalTransforms();
+
+    /**
+     * t(x) of a transformed parameter. */
+    double ToProposalTransform(unsigned parameter, double x) const;
+
+    /**
+     * x(t) of a transformed parameter; false if x is not finite, lies outside the
+     * limits, or rounds onto a bound of a logit coordinate. */
+    bool FromProposalTransform(unsigned parameter, double t, double& x) const;
+
+    /**
+     * Sum of log(dx/dt) over the transformed parameters at x (0 without any): the
+     * Jacobian term of the acceptance of a local move. */
+    double ProposalLogJacobian(const std::vector<double>& x) const;
+
+    /**
+     * Index of the first transformed parameter of x on a bound of its coordinate
+     * (t = -inf or +inf), where a chain could never move; GetNParameters() if none. */
+    unsigned FindProposalTransformBound(const std::vector<double>& x) const;
+
+    /**
+     * Width of t over the central 98% of the limits: the unit of factorized steps. */
+    double ProposalTransformWidth(unsigned parameter) const;
+
+    /**
+     * Variance of t for x flat between the limits: the initial multivariate covariance. */
+    double ProposalTransformVariance(unsigned parameter) const;
+
+    /**
      * Range of the contiguous coordinate of a parameter with a disjoint flat
      * prior that lies within the parameter's limits: support outside them is
      * never accepted, so steps are scaled to the part inside. */
@@ -2191,10 +2272,16 @@ protected:
 
     /**
      * Per-chain parameter statistics in the proposal coordinates (contiguous
-     * coordinates for disjoint flat priors), used to learn multivariate proposal
-     * covariances. Kept only when HasContiguousProposals(); they follow every
+     * coordinates for disjoint flat priors, t for SetProposalTransform), used to learn
+     * multivariate proposal covariances. Kept only when HasProposalCoordinates(); they follow every
      * reset of fMCMCStatistics through UpdateChainStatistics. */
     std::vector<BCEngineMCMC::Statistics> fMCMCProposalStatistics;
+
+    /**
+     * Proposal transforms by parameter name (SetProposalTransform), and as resolved to
+     * parameter indices at the last MCMC initialization (empty: none). */
+    std::map<std::string, ProposalTransform> fProposalTransformNames;
+    std::vector<ProposalTransform> fProposalTransforms;
 
     /**
      * Update fMCMCStatistics[chain] and, when needed, fMCMCProposalStatistics[chain]

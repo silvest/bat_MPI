@@ -893,3 +893,45 @@ engine's counters; an unfilled parameter with the same prior never enters its
 gap. config: validation, folding, SetPrecision, and switching the feature off
 reproduces the chains exactly. cache: a saved proposal with a hot replica inside
 the gap loads with and without gap filling.
+
+Proposal transforms (log, logit)
+--------------------------------
+
+  model.SetProposalTransform("mstar", BCEngineMCMC::kProposalLogit); // t = log((x - lo)/(hi - x))
+  model.SetProposalTransform("gstar", BCEngineMCMC::kProposalLog);   // t = log x; lower limit >= 0
+
+Local Metropolis moves of a transformed parameter step in t(x) instead of x. The
+multivariate proposal draws t' = t + L z and learns its covariance in t; the
+factorized one draws t' = t + s r w, with w the width of t over the central 98%
+of the limits. A step symmetric in t is not symmetric in x, so the acceptance is
+min(1, [pi(x')/pi(x)] J(x')/J(x)) with J = dx/dt (x for log, (x - lo)(hi - x)/(hi
+- lo) for logit); with parallel tempering only the likelihood is tempered, never
+J. The posterior, every sample and every output stay in x: only the moves change.
+logit sends both limits to infinity, so no step of that parameter leaves its
+range and a posterior pressed against a limit is sampled with ordinary steps; log
+turns a product of positive parameters into a sum.
+
+Parameters with a BCDisjointFlatPrior keep their gap-free coordinate and cannot
+be transformed. Interval jumps, gap filling and replica exchanges move other
+parameters or whole states and are unaffected. A random initial point on a bound
+of a transformed coordinate is drawn again; a user-defined one is refused. A
+proposal cache written with transforms has version 5: a TRANSFORMS record (index
+and kind of each transformed parameter) follows ADAPTATION, and the R-value
+history is optional. It is loaded only by a run with the same transforms; caches
+of versions 1-4 load as before into a run without any.
+
+Every saved starting point must have finite proposal coordinates. A cache
+with a zero log parameter or a logit endpoint is rejected before the chains
+are initialized, so another cache can be tried on the same engine. When
+continuing a ROOT tree, this requirement applies to every imported row.
+Earlier points contribute to the proposal covariance even if the last point
+is interior. The error identifies the entry, chain and parameter.
+
+ProposalTransform_* tests use a parameter piled against its upper limit (logit),
+a log-normal one (log) and a Gaussian control. multivariate, factorized, pt:
+the moments of the cold (and, with PT, hot) chains against their exact values,
+which fail if the Jacobian is dropped or tempered. The config case checks
+settings, errors, SetPrecision, narrow ranges, ROOT tree continuation and
+the version-5 cache round trip, including retry after an invalid position.
+CMake exports BAT_HAS_PROPOSAL_TRANSFORMS; bat-config --features reports
+proposal-transforms; BCEngineMCMC.h defines the macro BAT_HAS_PROPOSAL_TRANSFORMS.
