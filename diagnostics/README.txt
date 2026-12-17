@@ -920,10 +920,18 @@ and kind of each transformed parameter) follows ADAPTATION, and the R-value
 history is optional. It is loaded only by a run with the same transforms; caches
 of versions 1-4 load as before into a run without any.
 
+Every saved starting point must have finite proposal coordinates. A cache
+with a zero log parameter or a logit endpoint is rejected before the chains
+are initialized, so another cache can be tried on the same engine. When
+continuing a ROOT tree, this requirement applies to every imported row.
+Earlier points contribute to the proposal covariance even if the last point
+is interior. The error identifies the entry, chain and parameter.
+
 ProposalTransform_* tests use a parameter piled against its upper limit (logit),
 a log-normal one (log) and a Gaussian control. multivariate, factorized, pt:
 the moments of the cold (and, with PT, hot) chains against their exact values,
-which fail if the Jacobian is dropped or tempered. config: settings, errors,
-SetPrecision and the version-5 cache round trip.
+which fail if the Jacobian is dropped or tempered. The config case checks
+settings, errors, SetPrecision, narrow ranges, ROOT tree continuation and
+the version-5 cache round trip, including retry after an invalid position.
 CMake exports BAT_HAS_PROPOSAL_TRANSFORMS; bat-config --features reports
 proposal-transforms; BCEngineMCMC.h defines the macro BAT_HAS_PROPOSAL_TRANSFORMS.

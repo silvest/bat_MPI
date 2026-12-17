@@ -12,6 +12,7 @@
 #include <BAT/BCLog.h>
 #include <mpi.h>
 #include <cmath>
+#include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -111,8 +112,98 @@ static std::string slurp(const std::string& file)
     return s.str();
 }
 
+struct Flat : BCModel {
+    Flat(double lo = 0., double hi = 1.) : BCModel("transform_flat") {
+        AddParameter("x", lo, hi);
+        GetParameter(0).SetPriorConstant();
+        SetNChains(1);
+        SetRandomSeed(13579);
+        SetInitialPositionScheme(kInitCenter);
+        SetNIterationsPreRunFactorized(0);
+        SetNIterationsPreRunMin(100);
+        SetNIterationsPreRunMax(100);
+        SetNIterationsPreRunCheck(50);
+        SetNIterationsRun(100);
+    }
+    double LogLikelihood(const std::vector<double>&) override { return 0.; }
+};
+
+static void checkNarrowRanges()
+{
+    // Check both the zero-limit case and the ordinary positive log range.
+    for (double lo : {0., 1.}) {
+        Flat m(lo, 2.);
+        m.SetProposalTransform("x", BCEngineMCMC::kProposalLog);
+        m.InitializeProposalTransforms();
+        const double expected = lo == 0. ? 1. : 1. - 2. * std::log(2.) * std::log(2.);
+        check(std::abs(m.ProposalTransformVariance(0) - expected) < 1.e-14, "wrong log variance");
+    }
+
+    // Start directly with the joint proposal so that factorized moves cannot
+    // mask a zero initial covariance.
+    Flat joint(1., 1.000001);
+    joint.SetProposeMultivariate(true);
+    joint.SetProposalTransform("x", BCEngineMCMC::kProposalLog);
+    joint.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    const double t = std::log(1.000001);
+    check(std::abs(joint.ProposalTransformVariance(0) / (t * t / 12.) - 1.) < 1.e-10,
+          "inaccurate variance for a narrow log range");
+    check(joint.GetStatistics(0).variance[0] > 0., "joint log proposal never moved");
+
+    // The 1% and 99% quantiles round to the endpoints in physical coordinates.
+    Flat single(1., 1.00000000000001);
+    single.SetProposeMultivariate(false);
+    single.SetInitialScaleFactors({0.1});
+    single.SetProposalTransform("x", BCEngineMCMC::kProposalLogit);
+    single.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    check(std::abs(single.ProposalTransformWidth(0) - 2. * std::log(99.)) < 1.e-12,
+          "inaccurate width for a narrow logit range");
+    check(single.GetStatistics(0).variance[0] > 0., "factorized logit proposal never moved");
+}
+
+static void checkTreeRestart()
+{
+    struct Writer : Flat {
+        // Record exactly [start, start + 1/4] with an interior final point.
+        double ProposalFunction(unsigned, unsigned) override {
+            return GetPhase() == kMainRun && GetCurrentIteration() == 1 ? 0.25 : 0.;
+        }
+    };
+    for (double start : {0., 0.25}) {
+        const std::string file = start == 0. ? "restart_bound.root" : "restart_interior.root";
+        {
+            Writer writer;
+            writer.SetProposeMultivariate(false);
+            writer.SetInitialPositions(std::vector<double>{start});
+            writer.SetNIterationsPreRunMin(1);
+            writer.SetNIterationsPreRunMax(1);
+            writer.SetNIterationsRun(2);
+            writer.WriteMarkovChain(file, "RECREATE", true, false);
+            writer.MarginalizeAll(BCIntegrate::kMargMetropolis);
+            writer.CloseOutputFile();
+            check(writer.Getx(0, 0) == start + 0.25, "restart fixture must end inside the bounds");
+        }
+        Flat reader;
+        reader.SetProposeMultivariate(true);
+        reader.SetProposalTransform("x", BCEngineMCMC::kProposalLogit);
+        const auto resume = [&] { reader.PrepareToContinueMarginalization(file, "", "", true, false); };
+        if (start == 0.) {
+            const std::string what = throws<std::runtime_error>(resume);
+            check(what.find("proposal coordinate") != std::string::npos, "bound in earlier tree row: " + what);
+        } else {
+            resume();
+            reader.MarginalizeAll(BCIntegrate::kMargMetropolis);
+            check(reader.GetStatistics(0).n_samples == 2 + reader.GetNIterationsRun(), "interior tree did not continue");
+        }
+        std::remove(file.c_str());
+    }
+}
+
 static void config()
 {
+    checkTreeRestart();
+    checkNarrowRanges();
+
     // Settings
     {
         Model m;
@@ -188,7 +279,19 @@ static void config()
           "cache does not record the transforms:\n" + text.substr(0, 200));
     check(slurp(linear).find("TRANSFORMS") == std::string::npos, "a cache without transforms records some");
     {
+        // Replace the last chain's position, immediately before the R-value history.
+        const std::string bad = "proposal_transform_bound.txt";
+        const auto end = text.find("\nRVALUE_HISTORY ");
+        check(end != std::string::npos, "expected R-value history in the two-chain cache");
+        std::ofstream(bad) << text.substr(0, text.rfind('\n', end - 1) + 1) << "0 1 0" << text.substr(end);
         Model m; configure(m, true, false);
+        m.LoadProposalFunction(bad, 0);
+        const std::string what = throws<std::runtime_error>([&] { m.MetropolisPreRun(); });
+        check(what.find("proposal coordinate") != std::string::npos, "invalid saved position: " + what);
+        check(m.untouched() && m.GetNIterationsPreRunFactorized() == 1000,
+              "invalid saved position changed the engine before rejection");
+        std::remove(bad.c_str());
+        // Retrying on the same engine must work.
         m.LoadProposalFunction(file, 10);
         m.SetNIterationsRun(100);
         m.MarginalizeAll(BCIntegrate::kMargMetropolis);
