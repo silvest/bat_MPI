@@ -27,11 +27,15 @@ flat support (w^2/12 for a width w). With D the diagonal of those precisions and
 centers,
     precision  P = H+ + D,     mean  m = P^-1 (H+ x + g+ + D c),
 where H+ keeps the positive eigenvalues of H, and g+ the part of g along them (a
-Newton step only where the expansion has curvature). A parameter with a disjoint flat
-prior (flat_intervals) is described in its gap-free coordinate, the allowed width below
-it, in which its support is the interval holding the mode's point or, if the mode's
-samples spread over several intervals (--span-fraction), the whole gap-free range. The
-library then lists the intervals (version 2), and BAT maps it into that coordinate.
+Newton step only where the expansion has curvature). A gradient element that HEPfit
+could not resolve above the model noise (nan), or of an unusable parameter (status 3,
+whose Hessian row and column are zero), counts as zero: no Newton step along it.
+
+A parameter with a disjoint flat prior (flat_intervals) is described in its gap-free
+coordinate, the allowed width below it, in which its support is the interval holding
+the mode's point or, if the mode's samples spread over several intervals
+(--span-fraction), the whole gap-free range. The library then lists the intervals
+(version 2), and BAT maps it into that coordinate.
 
 The library covers --parameters (default: every parameter of the Hessians file). For a
 subset S, the shape is that of S with the other parameters fixed (the precision block
@@ -330,7 +334,13 @@ def cmd_library(a):
         top = max(lam.max(), 0.)
         pos = lam > a.eigen_floor * top
         Hp = (V[:, pos] * lam[pos]) @ V[:, pos].T
-        g = V[:, pos] @ (V[:, pos].T @ pt['gradient']) if not a.no_gradient else np.zeros(n)
+        unresolved = ~np.isfinite(pt['gradient'])
+        unusable = pt['status'] == 3
+        if unresolved.any() or unusable.any():
+            print(f"  {m}: no Newton step along {int(unusable.sum())} unusable parameters (status 3) and "
+                  f"{int((unresolved & ~unusable).sum())} unresolved gradient elements")
+        grad = np.where(unresolved | unusable, 0., pt['gradient'])
+        g = V[:, pos] @ (V[:, pos].T @ grad) if not a.no_gradient else np.zeros(n)
         P = Hp + np.diag(Dd)
         w = np.linalg.eigvalsh(P)
         if w.min() <= 1e-12 * w.max():
