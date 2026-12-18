@@ -3,6 +3,7 @@
 // the initial positive/monotone sequence convention used by ArviZ.
 #include "BCEngineMCMC.h"
 #include <Math/QuantFuncMathCore.h>
+#include <algorithm>
 #include <cmath>
 #include <complex>
 #include <iomanip>
@@ -195,42 +196,59 @@ BCEngineMCMC::RankDiagnostics BCEngineMCMC::DiagnoseChains(
 }
 
 void BCEngineMCMC::SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per_chain,
-                                         const std::string& output)
+                                         const std::string& output, unsigned max_draws_per_chain)
 {
     if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
         throw std::logic_error("Configure rank diagnostics before initialization");
     if (window_sweeps && !ess_per_chain)
         throw std::invalid_argument("The ESS target per cold chain must be positive");
+    // A stride of ceil(retained/cap) keeps more than cap/2 draws, so 16 guarantees
+    // eight and 2 * ess_per_chain guarantees at least ess_per_chain.
+    if (window_sweeps && max_draws_per_chain &&
+        max_draws_per_chain < std::max<unsigned long long>(16, 2ull * ess_per_chain))
+        throw std::invalid_argument("The diagnosed draws per cold chain must be at least 16 and twice the ESS target per cold chain");
     fWarmup.convergence_window = window_sweeps;
     fWarmup.ess_per_chain = ess_per_chain;
     fWarmup.convergence_output = output;
+    fWarmup.max_draws_per_chain = max_draws_per_chain;
 }
 
 BCEngineMCMC::DiagnosticDraws BCEngineMCMC::PrepareDiagnosticDraws(unsigned sweeps) const
 {
     if (!fWarmup.convergence_window) return {};
-    const size_t n = sweeps / GetNLag();
-    if (GetNColdChains() < 2 || n < 8 || !GetNFreeParameters())
+    const unsigned retained = sweeps / GetNLag();
+    if (GetNColdChains() < 2 || retained < 8 || !GetNFreeParameters())
         throw std::invalid_argument("Rank diagnostics need at least two cold chains, eight retained draws each and a free parameter");
-    DiagnosticDraws draws(GetNParameters());
+    const unsigned cap = fWarmup.max_draws_per_chain ? fWarmup.max_draws_per_chain :
+        unsigned(std::min<unsigned long long>(std::numeric_limits<unsigned>::max(), 100ull * fWarmup.ess_per_chain));
+    DiagnosticDraws buffer;
+    buffer.stride = retained / cap + (retained % cap != 0);
+    buffer.kept = retained / buffer.stride;
+    buffer.offset = retained - buffer.kept * buffer.stride;
+    buffer.draws.resize(GetNParameters());
     for (unsigned p = 0; p < GetNParameters(); ++p)
-        if (!GetParameter(p).Fixed()) draws[p].resize(n * GetNColdChains());
-    return draws;
+        if (!GetParameter(p).Fixed()) buffer.draws[p].resize(size_t(buffer.kept) * GetNColdChains());
+    const double megabytes = 8e-6 * buffer.kept * GetNColdChains() * GetNFreeParameters();
+    BCLog::OutSummary(Form(" --> Rank diagnostics buffer: %u of %u retained draws per cold chain (stride %u), %.1f MB.",
+        buffer.kept, retained, buffer.stride, megabytes));
+    return buffer;
 }
 
-void BCEngineMCMC::RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned index) const
+void BCEngineMCMC::RecordDiagnosticDraws(DiagnosticDraws& buffer, unsigned retained) const
 {
+    if (retained < buffer.offset || (retained - buffer.offset + 1) % buffer.stride) return;
+    const size_t index = (retained - buffer.offset + 1) / buffer.stride - 1;
     const unsigned cold = GetNColdChains();
-    for (unsigned p = 0; p < draws.size(); ++p) {
-        if (draws[p].empty()) continue;
-        const size_t n = draws[p].size() / cold;
+    for (unsigned p = 0; p < buffer.draws.size(); ++p) {
+        if (buffer.draws[p].empty()) continue;
         for (unsigned c = 0; c < cold; ++c)
-            draws[p][c*n + index] = fMCMCStates[c].parameters[p];
+            buffer.draws[p][c*size_t(buffer.kept) + index] = fMCMCStates[c].parameters[p];
     }
 }
 
-void BCEngineMCMC::AssessDiagnosticDraws(const DiagnosticDraws& draws, bool production)
+void BCEngineMCMC::AssessDiagnosticDraws(const DiagnosticDraws& buffer, bool production)
 {
+    const auto& draws = buffer.draws;
     const char* phase = production ? "production" : "settling";
     const unsigned chains = GetNColdChains();
     std::ostringstream rows;
@@ -247,8 +265,8 @@ void BCEngineMCMC::AssessDiagnosticDraws(const DiagnosticDraws& draws, bool prod
             BCLog::OutWarning(Form("%s: %s failed %s (rank split R-hat %.7g, bulk ESS %.6g, tail ESS %.6g)",
                 phase, name.c_str(), d.reason.c_str(), d.rhat, d.ess_bulk, d.ess_tail));
         }
-        rows << phase << ',' << csvName(name) << ',' << chains << ',' << draws[p].size()/chains
-             << ',' << GetNLag() << ',' << d.rhat << ',' << d.ess_bulk << ',' << d.ess_tail
+        rows << phase << ',' << csvName(name) << ',' << chains << ',' << buffer.kept
+             << ',' << GetNLag() << ',' << buffer.stride << ',' << d.rhat << ',' << d.ess_bulk << ',' << d.ess_tail
              << ',' << rhat_limit << ',' << double(chains)*fWarmup.ess_per_chain << ','
              << d.Passed() << ',' << d.reason << '\n';
     }
@@ -257,7 +275,7 @@ void BCEngineMCMC::AssessDiagnosticDraws(const DiagnosticDraws& draws, bool prod
         phase, failed ? "FAILED" : "passed", failed, checked, rhat_limit, double(chains)*fWarmup.ess_per_chain));
     if (!production) fWarmup.settling_rows = rows.str();
     if (!fWarmup.convergence_output.empty()) {
-        const std::string header = "phase,parameter,chains,draws_per_chain,lag,rhat,ess_bulk,ess_tail,rhat_limit,min_ess,passed,reason\n";
+        const std::string header = "phase,parameter,chains,draws_per_chain,lag,stride,rhat,ess_bulk,ess_tail,rhat_limit,min_ess,passed,reason\n";
         WriteStatusFile(fWarmup.convergence_output, header + fWarmup.settling_rows + (production ? rows.str() : ""));
     }
     auto& s = fWarmup.status;

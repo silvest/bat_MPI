@@ -657,9 +657,14 @@ public:
      * production draws. Both use GetNLag(). Zero window disables (default).
      * Requires staged warmup or a fixed proposal load and >= 2 cold chains.
      * A failed settling check stops before production after saving any requested
-     * proposal. Production draws remain available even if their check fails. */
+     * proposal. Production draws remain available even if their check fails.
+     * Each phase diagnoses at most max_draws_per_chain draws per cold chain
+     * (0: 100 * ess_per_chain): longer phases keep every stride-th retained draw,
+     * aligned to the end. Thinning cannot raise a stationary chain's true ESS,
+     * so a pass on the thinned draws implies the ESS threshold for all of them.
+     * An explicit cap must be at least 16 and at least 2 * ess_per_chain. */
     void SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per_chain = 100,
-                              const std::string& output = "");
+                              const std::string& output = "", unsigned max_draws_per_chain = 0);
     struct RankDiagnostics {
         double rhat = std::numeric_limits<double>::quiet_NaN();
         double ess_bulk = std::numeric_limits<double>::quiet_NaN();
@@ -2566,7 +2571,7 @@ protected:
         double scale_target = 0.25, scale_gain = 2., scale_decay = 0.6;
         bool fixed_kernel = false;
         std::string output;
-        unsigned convergence_window = 0, ess_per_chain = 100;
+        unsigned convergence_window = 0, ess_per_chain = 100, max_draws_per_chain = 0;
         std::string convergence_output, settling_rows;
         PreRunStatus status;
     } fWarmup;
@@ -2583,9 +2588,16 @@ protected:
     void RecordPreRunEfficiencies(bool settling, bool joint);
     void RunFixedProposalWarmup(unsigned sweeps);
     void UpdatePreRunStatusOutput() const;
-    typedef std::vector<std::vector<double>> DiagnosticDraws;
+    // Per parameter (empty if fixed), chain-major. Of the retained draws, the
+    // first offset are skipped and then every stride-th is kept, ending at the last.
+    struct DiagnosticDraws {
+        std::vector<std::vector<double>> draws;
+        unsigned stride = 1, kept = 0, offset = 0;
+        bool empty() const { return draws.empty(); }
+    };
     DiagnosticDraws PrepareDiagnosticDraws(unsigned sweeps) const;
-    void RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned index) const;
+    /** retained: 0-based index of the retained (post-lag) draw within the phase. */
+    void RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned retained) const;
     void AssessDiagnosticDraws(const DiagnosticDraws& draws, bool production);
     void CheckSettlingResult() const;
     static void WriteStatusFile(const std::string& filename, const std::string& contents);

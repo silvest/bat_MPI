@@ -43,6 +43,12 @@ static void numerical()
           std::abs(d.ess_tail-74.974818631)<1e-6, "folded R-hat or tail ESS failed");
     check(!BCEngineMCMC::DiagnoseChains(x, 1).Passed() &&
           !BCEngineMCMC::DiagnoseChains({1.,2.,3.,4.}, 2).Passed(), "insufficient data passed");
+    // Thinning keeps every other draw: the ESS of the subsample cannot exceed the full one.
+    std::vector<double> thinned;
+    for (unsigned c = 0; c < 4; ++c)
+        for (unsigned j = 0; j < 501; j += 2) thinned.push_back(x[c*501 + j]);
+    const auto full = BCEngineMCMC::DiagnoseChains(x, 4), t = BCEngineMCMC::DiagnoseChains(thinned, 4);
+    check(t.ess_bulk < full.ess_bulk && t.ess_tail < full.ess_tail, "thinning raised the ESS");
     std::fill(x.begin(), x.begin()+501, 2.);
     check(BCEngineMCMC::DiagnoseChains(x, 4).reason=="stuck_chain", "one stuck chain passed");
     x[250] = std::numeric_limits<double>::quiet_NaN();
@@ -72,6 +78,13 @@ public:
     double LogLikelihood(const std::vector<double>& p) override { return -.5*p[0]*p[0]; }
     unsigned callbacks = 0;
     void MCMCUserIterationInterface() override { ++callbacks; }
+    // 6001 retained draws under a cap of 1000: stride 7, 857 kept, the first 2 skipped.
+    bool ThinningLayout()
+    {
+        const auto b = PrepareDiagnosticDraws(12003);
+        return b.stride == 7 && b.kept == 857 && b.offset == 2 && b.draws.size() == 2 &&
+               b.draws[0].size() == 4*857 && b.draws[1].empty();
+    }
 };
 
 static std::string read(const char* file)
@@ -89,9 +102,26 @@ static void lifecycle()
           status.posterior_convergence_passed, "healthy run failed");
     check(ok.callbacks == 6001 && ok.GetStatistics().n_samples == 4*6001, "incorrect production sample");
     const auto report = read("check_rank.csv");
-    check(report.find("settling,\"x\",4,8000,2,")!=std::string::npos &&
-          report.find("production,\"x\",4,6001,2,")!=std::string::npos &&
+    check(report.find("settling,\"x\",4,8000,2,1,")!=std::string::npos &&
+          report.find("production,\"x\",4,6001,2,1,")!=std::string::npos &&
           report.find("fixed")==std::string::npos, "wrong window, lag, temperature or parameters");
+
+    // A capped buffer diagnoses a thinned subsample, aligned to the end of each phase.
+    Model capped(12003, true);
+    bool rejected = false;
+    try { capped.SetConvergenceChecks(16000, 100, "check_rank.csv", 199); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected, "cap below twice the ESS target accepted");
+    capped.SetConvergenceChecks(16000, 100, "check_rank.csv", 1000);
+    check(capped.ThinningLayout(), "wrong thinning layout");
+    capped.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    const auto& thinned = capped.GetPreRunStatus();
+    const auto capped_report = read("check_rank.csv");
+    check(thinned.settling_check_passed && thinned.posterior_convergence_passed &&
+          capped.callbacks == 6001 && capped.GetStatistics().n_samples == 4*6001 &&
+          capped_report.find("settling,\"x\",4,1000,2,8,")!=std::string::npos &&
+          capped_report.find("production,\"x\",4,857,2,7,")!=std::string::npos,
+          "capped buffer did not thin, or thinned the production sample");
 
     Model bad(16);
     bad.MarginalizeAll(BCIntegrate::kMargMetropolis);
