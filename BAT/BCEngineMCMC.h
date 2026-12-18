@@ -68,6 +68,8 @@ class BCDisjointFlatPrior;
 
 /** Separate fixed-kernel and production rank diagnostics. */
 #define BAT_HAS_CONVERGENCE_CHECKS 1
+/** All retained production draws are checked, including histogram-only runs. */
+#define BAT_HAS_FULL_PRODUCTION_CONVERGENCE 1
 
 // ---------------------------------------------------------
 

@@ -113,6 +113,19 @@ public:
     }
 };
 
+// HEPfit opens its output file after a successful warmup even when only
+// histograms are requested. Its initializer then disables chain writing.
+class HistogramModel : public OutputModel {
+public:
+    bool open_file = true;
+    void InitializeMarkovChainTree(bool replace_tree, bool replace_file) override
+    {
+        if (open_file)
+            OutputModel::InitializeMarkovChainTree(replace_tree, replace_file);
+        WriteMarkovChainRun(false);
+    }
+};
+
 static std::string read(const char* file)
 {
     std::ifstream in(file);
@@ -161,6 +174,24 @@ static void checkOutput()
     OutputModel unsaved;
     unsaved.MarginalizeAll(BCIntegrate::kMargMetropolis);
     check(read("check_rank.csv") == csv, "temporary storage changed production diagnostics");
+
+    HistogramModel histograms;
+    histograms.WriteMarkovChain("check_histograms.root", "RECREATE", true, false);
+    histograms.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    check(histograms.GetMarkovChainTree() && !histograms.GetMarkovChainTree()->GetEntries() &&
+          read("check_rank.csv") == csv, "histogram-only output changed production diagnostics");
+    histograms.CloseOutputFile();
+
+    HistogramModel missing;
+    missing.open_file = false;
+    missing.WriteMarkovChain("check_missing.root", "RECREATE", true, false);
+    bool rejected = false;
+    try { missing.MarginalizeAll(BCIntegrate::kMargMetropolis); }
+    catch (const std::runtime_error& e) {
+        rejected = std::string(e.what()).find("requested ROOT output") != std::string::npos;
+    }
+    check(rejected && !missing.callbacks && !missing.GetPreRunStatus().posterior_convergence_assessed,
+          "failed output initialization silently switched to temporary storage");
 
     OutputModel incomplete;
     incomplete.WriteMarkovChain("check_incomplete.root", "RECREATE", true, false);

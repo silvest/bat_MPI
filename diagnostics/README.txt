@@ -434,6 +434,9 @@ flushes the ROOT tree and reads one free parameter at a time in cold-chain
 order. It skips any pre-run entries and checks the row count, phase and chain
 indices. A missing or unreadable sample raises an error and leaves production
 unassessed. The lag, histograms and chain output are unchanged by the cap.
+Clients can check BAT_HAS_FULL_PRODUCTION_CONVERGENCE in BCEngineMCMC.h or
+the CMake package. The four-argument signature alone also exists in an
+earlier implementation that subsampled production.
 
 The settling buffer uses at most 8 * free parameters * cold chains * cap
 bytes (240 MB for 150 parameters, 20 cold chains and a cap of 10000). The

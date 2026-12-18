@@ -3150,9 +3150,7 @@ bool BCEngineMCMC::Metropolis()
         fMCMCNIterationsRun > unsigned(std::numeric_limits<int>::max()) || fMCMCPhase == kMainRun))
         throw std::invalid_argument("Rank checks require a fresh production run with at least eight retained draws per chain");
 
-    // A failed attempt to initialize the requested output must not silently
-    // switch the production check to a different source.
-    const bool check_tree = fWarmup.convergence_window && fMCMCFlagWriteChainToFile;
+    const bool check_output = fWarmup.convergence_window && fMCMCFlagWriteChainToFile;
     // check if prerun should be performed
     if (fMCMCPhase == BCEngineMCMC::kUnsetPhase) {
         const unsigned ranks = static_cast<unsigned>(std::max(1, procnum));
@@ -3174,8 +3172,11 @@ bool BCEngineMCMC::Metropolis()
     CheckSettlingResult();
     if (!fMCMCOutputFile && fMCMCFlagWriteChainToFile) // HEPfit Note: Modification required to access Root tree from HEPfit consistently.
         InitializeMarkovChainTree(false, false);
-    if (check_tree && (!fMCMCFlagWriteChainToFile || !fMCMCTree))
-        throw std::runtime_error("Cannot check production convergence without the requested ROOT chain");
+    // A derived initializer can open the file for histograms and turn off
+    // chain writing. Check the requested output here, then let the final
+    // write flag select the source of the production draws.
+    if (check_output && (!fMCMCOutputFile || !fMCMCOutputFile->IsWritable() || !fMCMCTree))
+        throw std::runtime_error("Cannot initialize the requested ROOT output for production convergence checks");
     auto production_draws = PrepareDiagnosticDraws(fMCMCNIterationsRun, true);
 
     // check that correct objects of correct size have been created
