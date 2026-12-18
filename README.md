@@ -87,11 +87,21 @@ in `ProductionPolicy::targets` and optional equal-width histogram axes.
 `max_iterations` enable cumulative fixed-proposal extensions up to the latter
 total per chain. With empty targets the original all-parameter check applies.
 
-Each checkpoint checks the selected rank R-hat, bulk and tail ESS, and
-68.27% and 95.45% highest-density regions across time and across chains
-grouped by each flagged nuisance. ESS can be advisory. Frozen chains and
-undefined diagnostics always fail. See `GetPreRunStatus().production_decision`
-and `production_accepted` for the selected marginals. The separate
-`posterior_convergence_passed` includes the strict checks on every parameter.
-On `retune`, use a saved proposal for a new adaptation and discarded settling
-phase in a fresh run. Never pool production from different attempts.
+Each checkpoint computes rank R-hat, bulk and tail ESS, and the 68.27% and
+95.45% highest-density regions. ESS can be advisory. Compare the time
+halves and each distinct grouping of whole chains by flagged nuisance
+means. If a single grouping fails while the time and range checks pass,
+the next checkpoint tests the same chain IDs again, even if the rankings
+change. A single failure first seen at the cap remains unconfirmed and
+blocks acceptance. A change in whether the 95.45% region contains zero
+can pass with a warning only when a pooled endpoint is within one bin
+of zero and all other region checks pass. Treat the exclusion of zero
+as unresolved in that case.
+
+Moving chains with high target R-hat continue up to the cap. A frozen
+chain can request earlier retuning. Undefined diagnostics always fail.
+See `GetPreRunStatus().production_decision` and `production_accepted` for the
+selected marginals. The separate `posterior_convergence_passed` includes
+the strict checks on every parameter. On `retune`, use a saved proposal
+for fresh adaptation, discarded settling and new production. Never pool
+production from different attempts.

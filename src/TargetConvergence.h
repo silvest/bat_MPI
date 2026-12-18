@@ -14,6 +14,32 @@ using Counts = std::vector<std::size_t>;
 using Values = std::vector<double>;
 using Policy = BCEngineMCMC::ProductionPolicy;
 using Target = BCEngineMCMC::ConvergenceTarget;
+using Partition = std::vector<unsigned>;
+using Partitions = std::map<Partition, std::string>;
+
+// Each key holds two sorted halves with the smaller first ID on the left.
+// Thus reversed rankings give the same comparison, including for odd
+// chain counts where the two groups also identify the omitted chain.
+inline Partitions nuisancePartitions(const std::map<std::string, Values>& slow)
+{
+    Partitions groups;
+    for (const auto& pair : slow) {
+        const auto& means = pair.second;
+        Partition ids(means.size());
+        std::iota(ids.begin(), ids.end(), 0);
+        std::stable_sort(ids.begin(), ids.end(), [&](unsigned i, unsigned j) {
+            return means[i] < means[j];
+        });
+        if (ids.size() % 2) ids.erase(ids.begin() + ids.size()/2);
+        if (ids.empty()) throw std::invalid_argument("Need at least two cold chains");
+        const auto middle = ids.begin() + ids.size()/2;
+        std::sort(ids.begin(), middle);
+        std::sort(middle, ids.end());
+        if (ids.front() > *middle) std::rotate(ids.begin(), middle, ids.end());
+        groups.emplace(std::move(ids), pair.first);
+    }
+    return groups;
+}
 
 inline void add(Counts& dest, const Counts& source)
 {
@@ -60,13 +86,21 @@ struct Regions {
             if (two[i] <= 0. && two[i+1] >= 0.) return true;
         return false;
     }
+    bool zeroNearBoundary() const {
+        return std::any_of(two.begin(), two.end(), [&](double edge) {
+            return std::abs(edge) <= width * (1. + 1.e-10);
+        });
+    }
 };
 
 struct Stability {
     double gap68 = 0., gap95 = 0., scale_gap = 0.;
     std::size_t outside = 0;
     bool topology = false, incompatible = false, zero_changed = false, clipped = false, invalid = false;
-    std::string worst;
+    std::string worst, zero_split;
+    std::size_t partitions = 0, failed_partitions = 0;
+    Partition isolated;
+    std::string confirmation = "none";
     double largest = -1.;
     void note(const std::string& split, double ratio) {
         if (ratio > largest) { largest = ratio; worst = split; }
@@ -112,7 +146,10 @@ struct Stability {
         compareBounds(pooled.two, a.two, b.two, gap95);
         if (pooled.includesZero() != a.includesZero() || pooled.includesZero() != b.includesZero()) {
             zero_changed = true;
-            note(split, std::numeric_limits<double>::infinity());
+            if (zero_split.empty()) zero_split = split;
+            // A change at histogram resolution leaves the exclusion of zero
+            // unresolved. Keep every other endpoint, region and scale test.
+            if (!pooled.zeroNearBoundary()) note(split, std::numeric_limits<double>::infinity());
         }
         if (!policy.scale_tolerance || invalid) return;
         const double ref = pooled.scale(), x = a.scale(), y = b.scale();
@@ -121,7 +158,19 @@ struct Stability {
         scale_gap = std::max(scale_gap, gap);
         note(split, gap / policy.scale_tolerance);
     }
-    bool passed() const { return !invalid && !clipped && !incompatible && !zero_changed && largest <= 1. + 1.e-10; }
+    bool passed() const { return !invalid && !clipped && !incompatible && largest <= 1. + 1.e-10; }
+    bool zeroWarning() const { return zero_changed && passed(); }
+    void include(const Stability& s) {
+        gap68 = std::max(gap68, s.gap68);
+        gap95 = std::max(gap95, s.gap95);
+        scale_gap = std::max(scale_gap, s.scale_gap);
+        invalid |= s.invalid;
+        topology |= s.topology;
+        incompatible |= s.incompatible;
+        zero_changed |= s.zero_changed;
+        if (zero_split.empty()) zero_split = s.zero_split;
+        note(s.worst, s.largest);
+    }
 };
 
 // One column at a time. Only small per-chain histograms survive the read.
@@ -160,7 +209,7 @@ struct Histograms {
     }
     Regions regions(const Counts& h) const { return Regions(h,lower,width); }
 
-    Stability assess(const Policy& policy, const std::map<std::string, Values>& slow) const
+    Stability assess(const Policy& policy, const Partitions& groups, const Partition& previous = {}) const
     {
         Stability result;
         result.outside = outside;
@@ -178,19 +227,31 @@ struct Histograms {
             } else result.compare(ref,ref,full,policy,"histogram_range");
         }
         result.compare(ref, regions(first), regions(last), policy, "time");
-        for (const auto& pair : slow) {
-            // Compare whole chains, never truncate a chain on nuisance values.
-            std::vector<unsigned> order(chain.size());
-            std::iota(order.begin(), order.end(), 0);
-            std::stable_sort(order.begin(), order.end(), [&](unsigned i, unsigned j) {
-                return pair.second[i] < pair.second[j];
-            });
+        const bool timeAndRangePassed = result.passed();
+        auto check = [&](const Partition& ids, const std::string& name) {
             Counts low(pooled.size()), high(pooled.size());
-            for (std::size_t i = 0; i < order.size()/2; ++i) {
-                add(low, chain[order[i]]);
-                add(high, chain[order[order.size()-1-i]]);
+            const auto half = ids.size()/2;
+            for (std::size_t i = 0; i < half; ++i) {
+                add(low, chain.at(ids[i]));
+                add(high, chain.at(ids[i+half]));
             }
-            result.compare(ref, regions(low), regions(high), policy, pair.first);
+            Stability split;
+            split.compare(ref, regions(low), regions(high), policy, name);
+            result.include(split);
+            ++result.partitions;
+            if (ids == previous) result.confirmation = split.passed() ? "cleared" : "confirmed";
+            if (!split.passed()) {
+                ++result.failed_partitions;
+                if (timeAndRangePassed && result.failed_partitions == 1) result.isolated = ids;
+                else result.isolated.clear();
+            }
+        };
+        for (const auto& group : groups) check(group.first, group.second);
+        // Re-evaluate the exact split even if the nuisance has recovered or
+        // its chain ordering changed since the preceding checkpoint.
+        if (!previous.empty() && !groups.count(previous)) check(previous, "previous_partition");
+        if (!result.isolated.empty() && result.isolated != previous) {
+            result.confirmation = "pending";
         }
         return result;
     }

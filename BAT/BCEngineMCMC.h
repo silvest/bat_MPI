@@ -2605,7 +2605,8 @@ protected:
         unsigned convergence_window = 0, ess_per_chain = 100, max_draws_per_chain = 0;
         std::string convergence_output, settling_rows;
         ProductionPolicy production;
-        std::vector<std::string> high_rhat;
+        // Per target, retain the two groups of chain IDs for confirmation.
+        std::map<std::string, std::vector<unsigned>> nuisance_rechecks;
         PreRunStatus status;
     } fWarmup;
     // Joint proposals, if selected, except during a prerun's factorized phase. Once the

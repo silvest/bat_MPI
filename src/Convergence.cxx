@@ -9,6 +9,7 @@
 #include <TFile.h>
 #include <TTree.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <iomanip>
@@ -370,6 +371,7 @@ void BCEngineMCMC::DiagnosticDraws::CopyTail(std::vector<double>& column, unsign
 
 void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool production)
 {
+    const auto started = std::chrono::steady_clock::now();
     const char* phase = production ? "production" : "settling";
     const unsigned chains = GetNColdChains();
     const size_t total = size_t(buffer.kept) * chains;
@@ -398,8 +400,7 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
     std::map<std::string, BATTarget::Histograms> histograms;
     std::map<std::string, Values> slow;
     std::vector<std::pair<std::string,RankDiagnostics>> results;
-    std::vector<std::string> high;
-    bool invalid = false, stuck = false, low_ess = false, persistent = false;
+    bool invalid = false, stuck = false, low_ess = false, high_rhat = false;
     unsigned failed = 0;
     for (unsigned p = 0; p < GetNParameters(); ++p) {
         if (GetParameter(p).Fixed()) continue;
@@ -442,11 +443,7 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
             }
             continue;
         }
-        if (d.rhat >= rhat_limit) {
-            high.push_back(name);
-            const auto& prev = fWarmup.high_rhat;
-            persistent |= std::find(prev.begin(), prev.end(), name) != prev.end();
-        }
+        high_rhat |= d.rhat >= rhat_limit;
         low_ess |= std::min(d.ess_bulk,d.ess_tail) < double(chains)*fWarmup.ess_per_chain;
         if (production) {
             auto axis = *it->second;
@@ -458,11 +455,18 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
         }
     }
     if (results.empty()) throw std::logic_error("No free parameter was checked");
+    const bool canExtend = production && unsigned(fMCMCCurrentIteration) / GetNLag() < policy.max_iterations / GetNLag();
+    const auto groups = BATTarget::nuisancePartitions(slow);
     std::map<std::string,BATTarget::Stability> scores;
-    bool stable = true, clipped = false, fragmentation = false;
+    bool stable = true, clipped = false, marginal_warning = false;
     for (const auto& entry : histograms) {
         auto& score = scores[entry.first];
-        score = entry.second.assess(policy, slow);
+        auto& recheck = fWarmup.nuisance_rechecks[entry.first];
+        score = entry.second.assess(policy, groups, recheck);
+        recheck = score.isolated;
+        if (!canExtend && score.confirmation == "pending") score.confirmation = "unconfirmed";
+        if (score.confirmation != "none")
+            BCLog::OutSummary(entry.first + ": isolated nuisance comparison " + score.confirmation);
         if (score.outside)
             BCLog::OutWarning(Form("%s: %zu draws outside the reporting histogram", entry.first.c_str(), score.outside));
         if (!score.passed())
@@ -470,9 +474,12 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
                 entry.first.c_str(), score.worst.c_str(), int(score.topology), score.gap68, score.gap95, score.scale_gap));
         else if (score.topology)
             BCLog::OutWarning(entry.first + ": a split sample has a one-bin gap in a connected pooled HPD region.");
+        if (score.zeroWarning())
+            BCLog::OutWarning(entry.first + ": 95% exclusion of zero is unresolved at histogram resolution ("
+                              + score.zero_split + ").");
         stable &= score.passed();
         clipped |= score.clipped;
-        fragmentation |= score.topology;
+        marginal_warning |= score.topology || score.zeroWarning();
         // A completely clipped sample can also leave a split with no
         // visible bins. Point the user to the reporting axis in that case.
         invalid |= score.invalid && !score.clipped;
@@ -480,22 +487,22 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
     auto& s = fWarmup.status;
     s.targeted = targeted;
     // A non-finite diagnostic or a frozen parameter is never a nuisance warning.
-    const bool healthy = !invalid && !stuck && high.empty();
+    const bool healthy = !invalid && !stuck && !high_rhat;
     const bool accept = targeted ? healthy && stable && (!production || !low_ess || policy.ess_advisory) : !failed;
     if (production) {
         ++s.production_checks;
         s.production_sweeps = fMCMCCurrentIteration;
         s.nuisance_failures = slow.size();
         s.production_accepted = accept;
-        if (accept) s.production_decision = (failed || fragmentation) ? "accepted_with_warnings" : "accepted";
+        if (accept) s.production_decision = (failed || marginal_warning) ? "accepted_with_warnings" : "accepted";
         else if (!targeted) s.production_decision = "failed";
         else if (invalid) s.production_decision = "invalid";
         else if (clipped) s.production_decision = "review_range";
-        else if (stuck || persistent) s.production_decision = "retune";
-        else if (s.production_sweeps / GetNLag() < policy.max_iterations / GetNLag())
-            s.production_decision = "continue";
-        else s.production_decision = high.empty() ? "limit_reached" : "retune";
-        fWarmup.high_rhat = high;
+        // Moving chains can continue to improve across many checkpoints.
+        // An elevated target R-hat requests retuning only at the cap.
+        else if (stuck) s.production_decision = "retune";
+        else if (canExtend) s.production_decision = "continue";
+        else s.production_decision = high_rhat ? "retune" : "limit_reached";
         s.posterior_convergence_assessed = s.production_decision != "continue";
         s.posterior_convergence_passed = s.posterior_convergence_assessed && !failed && stable;
     } else {
@@ -528,12 +535,16 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
                 rows << ',' << z.passed() << ',' << z.gap68 << ',' << z.gap95 << ',' << z.scale_gap
                      << ',' << z.topology << ',' << z.outside << ',' << csvName(z.worst)
                      << ',' << z.zero_changed << ',' << z.clipped << ',' << z.incompatible
-                     << ',' << h.lower << ',' << h.lower + h.width*h.pooled.size() << ',' << h.pooled.size();
+                     << ',' << h.lower << ',' << h.lower + h.width*h.pooled.size() << ',' << h.pooled.size()
+                     << ',' << z.zeroWarning() << ',' << csvName(z.zero_split)
+                     << ',' << z.partitions << ',' << z.failed_partitions << ',' << z.confirmation << ',';
+                for (std::size_t i = 0; i < z.isolated.size(); ++i)
+                    rows << (i == 0 ? "" : i == z.isolated.size()/2 ? " / " : " ") << z.isolated[i];
                 BCLog::OutSummary(Form(" --> Check %u at %u sweeps: %s, R-hat %.6g, bulk/tail ESS %.5g/%.5g, "
                     "HPD gaps %.4g/%.4g, scale gap %.4g, worst split %s.",
                     s.production_checks, s.production_sweeps, name.c_str(), d.rhat, d.ess_bulk, d.ess_tail,
                     z.gap68, z.gap95, z.scale_gap, z.worst.c_str()));
-            } else rows << ",,,,,,,,,,,,,";
+            } else rows << std::string(19, ',');
         }
         rows << '\n';
     }
@@ -542,13 +553,19 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
         failed, results.size(), rhat_limit, double(chains)*fWarmup.ess_per_chain));
     if (!fWarmup.convergence_output.empty()) {
         std::string header = "phase,parameter,chains,draws_per_chain,lag,stride,rhat,ess_bulk,ess_tail,rhat_limit,min_ess,passed,reason";
-        if (targeted) header += ",target,check,decision,stable,gap68,gap95,scale_gap,topology_changed,outside,worst_split,zero95_changed,clipped,incompatible_regions,axis_min,axis_max,axis_bins";
+        if (targeted) header += ",target,check,decision,stable,gap68,gap95,scale_gap,topology_changed,outside,worst_split,zero95_changed,clipped,incompatible_regions,axis_min,axis_max,axis_bins"
+                               ",zero95_warning,zero95_split,partitions,failed_partitions,nuisance_confirmation,isolated_chains";
         // Keep only the settling rows and the latest complete production snapshot.
         // This bounds memory and avoids quadratic log growth on long runs.
         if (!production) fWarmup.settling_rows = rows.str();
         WriteStatusFile(fWarmup.convergence_output, header + "\n" + fWarmup.settling_rows + (production ? rows.str() : ""));
     }
     if (production) UpdatePreRunStatusOutput();
+    if (production && targeted) {
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - started;
+        BCLog::OutSummary(Form(" --> Check %u took %.3f s for %zu parameters and %zu retained draws each.",
+                               s.production_checks, elapsed.count(), results.size(), total));
+    }
 }
 
 void BCEngineMCMC::CheckSettlingResult() const

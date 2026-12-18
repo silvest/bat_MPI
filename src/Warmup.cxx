@@ -176,7 +176,7 @@ void BCEngineMCMC::ResetPreRunStatus()
 {
     fWarmup.status = PreRunStatus();
     fWarmup.settling_rows.clear();
-    fWarmup.high_rhat.clear();
+    fWarmup.nuisance_rechecks.clear();
     fWarmup.status.targeted = !fWarmup.production.targets.empty();
     fWarmup.status.policy = fWarmup.policy;
     fWarmup.status.scale_adaptation = fWarmup.scale_adaptation;

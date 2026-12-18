@@ -323,6 +323,17 @@ static void testRegions()
     split.two = {-10., -.5, .5, 10.};
     check(!compare(pooled, split).passed() && compare(pooled, split).zero_changed,
           "one-bin change in zero inclusion ignored");
+    const Regions edge(Counts(20,1), 1., 1.);
+    auto other = edge;
+    other.two.front() = 0.;
+    auto ambiguous = compare(edge, other);
+    check(ambiguous.passed() && ambiguous.zeroWarning() && ambiguous.zero_split == "time",
+          "zero flip at the one-bin boundary blocked acceptance");
+    auto beyond = edge;
+    beyond.two.front() = 1.5;
+    check(!compare(beyond, other).passed(), "zero flip outside the boundary band accepted");
+    other.one.front() += 3.;
+    check(!compare(edge, other).passed(), "zero warning hid a separate interval failure");
     split.two = {-9., 9.};
     check(!compare(pooled, split).passed() && compare(pooled, split).scale_gap > .05,
           "scale bound change ignored");
@@ -337,6 +348,70 @@ static void testRegions()
     std::fill_n(draws.begin(), 20, 2.);
     auto clipped = Histograms(draws, 2, target).assess(policy, {});
     check(clipped.clipped && !clipped.passed(), "clipped 95% region accepted");
+}
+
+static void testPartitions()
+{
+    using namespace BATTarget;
+    const auto groups = nuisancePartitions({{"a",{0,1,2,3}}, {"b",{3,2,1,0}}, {"c",{1,0,3,2}}});
+    check(groups.size()==1 && groups.begin()->first==Partition({0,1,2,3}),
+          "permuted or reversed partitions counted twice");
+    const auto odd = nuisancePartitions({{"a",{0,1,2,3,4}}, {"b",{4,3,2,1,0}}, {"c",{0,2,1,3,4}}});
+    check(odd.size()==2 && odd.count({0,1,3,4}) && odd.count({0,2,3,4}),
+          "odd partition lost the identity of the omitted chain");
+
+    // Both time halves have 68.5% in bin one. Chains 0,1 have 70% and
+    // chains 2,3 have 67%, so one nuisance partition moves a 68% endpoint.
+    Values x, y;
+    for (unsigned c=0; c<4; ++c) {
+        for (unsigned j=0; j<1000; ++j) {
+            double noise = ((79*j+17*c)%997)/997.;
+            x.push_back(((37*j)%100 < (c<2 ? 70u : 67u) ? 1.1 : 2.1) + .5*noise);
+            y.push_back((c<2 ? -2. : 2.) + noise);
+        }
+    }
+    auto policy = PolicyFixture::settings();
+    auto& t = policy.targets.front();
+    t.bins = 2;
+    t.lower = 1.;
+    t.upper = 3.;
+    policy.ess_advisory = true;
+    Histograms h(x,4,t);
+    const auto first = h.assess(policy, groups);
+    check(!first.passed() && first.confirmation=="pending" && first.failed_partitions==1 &&
+          first.partitions==1 && first.isolated==groups.begin()->first, "missing pending split");
+    auto rotated = nuisancePartitions({{"a",{0,2,1,3}}});
+    check(h.assess(policy, rotated).passed(), "balanced split failed");
+    const auto next = h.assess(policy, rotated, first.isolated);
+    check(!next.passed() && next.confirmation=="confirmed" && next.partitions==2 &&
+          next.failed_partitions==1, "nuisance reordering silently cleared a failed split");
+    check(h.assess(policy, groups, first.isolated).partitions==1, "duplicate confirmation");
+    const Values same(x.begin(), x.begin()+1000);
+    Values balanced;
+    for (int i=0; i<4; ++i) balanced.insert(balanced.end(), same.begin(), same.end());
+    const auto recovered = Histograms(balanced,4,t).assess(policy, {}, first.isolated);
+    check(recovered.passed() && recovered.confirmation=="cleared" && recovered.isolated.empty(),
+          "cleared partition continued blocking production");
+
+    PolicyFixture model;
+    model.SetProductionPolicy(policy);
+    model.evaluate(x,y,1);
+    check(model.GetPreRunStatus().production_decision=="continue" &&
+          read("check_rank.csv").find(",pending,0 1 / 2 3")!=std::string::npos, "lost recheck state");
+    model.evaluate(x,balanced,2);
+    check(model.GetPreRunStatus().production_decision=="continue" &&
+          read("check_rank.csv").find(",confirmed,")!=std::string::npos, "missing confirmation");
+    model.evaluate(balanced,balanced,3);
+    check(model.GetPreRunStatus().production_accepted &&
+          read("check_rank.csv").find(",cleared,")!=std::string::npos, "failed to recover");
+    model.SetProductionPolicy(policy);
+    model.evaluate(x,y,3);
+    check(model.GetPreRunStatus().production_decision=="limit_reached" &&
+          read("check_rank.csv").find(",unconfirmed,")!=std::string::npos,
+          "first nuisance failure at cap must remain unconfirmed");
+    model.SetProductionPolicy(policy);
+    model.evaluate(x,balanced,1);
+    check(model.GetPreRunStatus().production_accepted, "stale partition survived reset");
 }
 
 static void testPolicy()
@@ -362,7 +437,14 @@ static void testPolicy()
     check(model.GetPreRunStatus().production_decision=="continue" &&
           !model.GetPreRunStatus().posterior_convergence_assessed, "premature verdict");
     model.evaluate(drift,x,2);
-    check(model.GetPreRunStatus().production_decision=="retune", "persisting target disagreement ignored");
+    check(model.GetPreRunStatus().production_decision=="continue", "moving chains retuned before cap");
+    model.evaluate(drift,x,3);
+    check(model.GetPreRunStatus().production_decision=="retune", "target disagreement ignored at cap");
+    model.SetProductionPolicy(policy);
+    model.evaluate(drift,x,1);
+    model.evaluate(drift,x,2);
+    model.evaluate(x,x,3);
+    check(model.GetPreRunStatus().production_accepted, "early disagreement prevented recovery");
     model.SetProductionPolicy(policy);
     model.SetConvergenceChecks(16000,1000);
     model.evaluate(x,x,1);
@@ -452,6 +534,7 @@ int main(int argc, char** argv)
         lifecycle();
         checkOutput();
         testRegions();
+        testPartitions();
         testPolicy();
         testExtension();
         std::cout << "Rank, folded rank, bulk/tail ESS and independent cold-chain phases passed\n";
