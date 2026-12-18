@@ -175,6 +175,7 @@ void BCEngineMCMC::SetPreRunStatusOutput(const std::string& filename)
 void BCEngineMCMC::ResetPreRunStatus()
 {
     fWarmup.status = PreRunStatus();
+    fWarmup.settling_rows.clear();
     fWarmup.status.policy = fWarmup.policy;
     fWarmup.status.scale_adaptation = fWarmup.scale_adaptation;
     fWarmup.status.scale_target = fWarmup.scale_target;
@@ -202,7 +203,8 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
     out << "policy,stage,stop_reason,adaptation_sweeps,settling_sweeps,adaptation_complete,settling_complete,proposal_loaded,"
            "adaptation_efficiency_outliers,adaptation_zero_acceptance,settling_efficiency_outliers,settling_zero_acceptance,"
            "legacy_rvalue_checked,legacy_rvalue_passed,posterior_convergence_assessed,scale_adaptation,scale_target,scale_gain,scale_decay,scale_max_log_step,factorized_scale_updates,joint_scale_updates,temperature_adaptation,temperature_updates,last_temperature_update,temperatures_frozen,"
-           "replica_reseeding,replica_reseeds,last_replica_reseed,chain_reseeding,chain_reseeds,last_chain_reseed\n"
+           "replica_reseeding,replica_reseeds,last_replica_reseed,chain_reseeding,chain_reseeds,last_chain_reseed,"
+           "settling_check_assessed,settling_check_passed,posterior_convergence_passed\n"
         << (s.policy == kPreRunStaged ? "staged" : "legacy") << ',' << s.stage << ',' << s.stop_reason << ','
         << s.adaptation_sweeps << ',' << s.settling_sweeps << ',' << s.adaptation_complete << ','
         << s.settling_complete << ',' << s.proposal_loaded << ',' << s.adaptation_efficiency_outliers << ','
@@ -213,17 +215,21 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
         << s.factorized_scale_updates << ',' << s.joint_scale_updates << ',' << s.temperature_adaptation << ','
         << s.temperature_updates << ',' << s.last_temperature_update << ',' << s.temperatures_frozen << ','
         << s.replica_reseeding << ',' << s.replica_reseeds << ',' << s.last_replica_reseed << ','
-        << s.chain_reseeding << ',' << s.chain_reseeds << ',' << s.last_chain_reseed << '\n';
+        << s.chain_reseeding << ',' << s.chain_reseeds << ',' << s.last_chain_reseed << ','
+        << s.settling_check_assessed << ',' << s.settling_check_passed << ',' << s.posterior_convergence_passed << '\n';
     if (!out) throw std::runtime_error("Cannot format warmup status: " + filename);
-    const std::string contents = out.str();
+    WriteStatusFile(filename, out.str());
+}
 
+void BCEngineMCMC::WriteStatusFile(const std::string& filename, const std::string& contents)
+{
     // A unique sibling avoids stale temporary files and keeps rename atomic.
     std::string temporary = filename + ".tmp.XXXXXX";
     const int fd = ::mkstemp(&temporary[0]);
     if (fd == -1) {
         const int error = errno;
         throw std::system_error(error, std::generic_category(),
-                                "Cannot create temporary warmup status for " + filename);
+                                "Cannot create temporary status file for " + filename);
     }
 
     const auto fail = [&](int error, const char* operation) {
@@ -237,14 +243,14 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
         if (count <= 0) {
             const int error = count < 0 ? errno : EIO;
             ::close(fd);
-            fail(error, "Cannot write warmup status for ");
+            fail(error, "Cannot write status file for ");
         }
         offset += count;
     }
     if (::close(fd) != 0)
-        fail(errno, "Cannot close temporary warmup status for ");
+        fail(errno, "Cannot close temporary status file for ");
     if (std::rename(temporary.c_str(), filename.c_str()) != 0)
-        fail(errno, "Cannot replace warmup status ");
+        fail(errno, "Cannot replace status file ");
 }
 
 void BCEngineMCMC::RecordPreRunEfficiencies(bool settling, bool joint)
@@ -276,7 +282,10 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     fWarmup.status.settling_sweeps = 0;
     fWarmup.status.settling_complete = false;
     // A separate phase uses fresh efficiency counters and journeys. No adaptation,
-    // user iteration callbacks, histograms, ROOT draws or convergence statistics.
+    // user iteration callbacks, histograms or ROOT draws. The optional rank
+    // check has its own buffer, disjoint from adaptation and production.
+    const unsigned start = sweeps - fWarmup.convergence_window;
+    auto draws = PrepareDiagnosticDraws(fWarmup.convergence_window);
     for (auto& statistics : fMCMCStatistics) statistics.Reset(false, true);
     ResetReplicaExchangeStatistics(true); // keep identities across the phase boundary
     fMCMCPhase = kPreRun;
@@ -291,6 +300,9 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     while (fMCMCCurrentIteration < static_cast<int>(sweeps)) {
         GetNewPointMetropolis();
         fWarmup.status.settling_sweeps = fMCMCCurrentIteration;
+        const unsigned done = fWarmup.status.settling_sweeps;
+        if (!draws.empty() && done > start && (done-start) % GetNLag() == 0)
+            RecordDiagnosticDraws(draws, (done-start) / GetNLag() - 1);
         if (fMCMCNIterationsPreRunCheck && fMCMCCurrentIteration % fMCMCNIterationsPreRunCheck == 0) {
             RecordPreRunEfficiencies(true, UseMultivariateProposal());
             UpdatePreRunStatusOutput();
@@ -302,6 +314,7 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     EndGapFillPhase();
     fWarmup.status.settling_complete = true;
     fWarmup.status.stage = "complete";
+    if (!draws.empty()) AssessDiagnosticDraws(draws, false);
     if (fWarmup.status.adaptation_efficiency_outliers || fWarmup.status.settling_efficiency_outliers)
         BCLog::OutWarning(Form("Warmup proposal diagnostics: %u acceptance estimates outside target in the last adaptation window; %u during fixed settling. These are tuning diagnostics, not posterior convergence tests.",
             fWarmup.status.adaptation_efficiency_outliers, fWarmup.status.settling_efficiency_outliers));

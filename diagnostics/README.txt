@@ -371,16 +371,80 @@ BAT upgrade: the engine layout/API changed. CMake exports BAT_HAS_STAGED_WARMUP
 and bat-config --features reports staged-warmup.
 
 GetPreRunStatus() and the optional atomic CSV distinguish:
-- stage: not_started, adapting, settling, complete;
+- stage: not_started, adapting, settling, complete, failed;
 - stop_reason: pending, adaptation_budget_exhausted, legacy_criteria_met,
-  legacy_maximum_reached, loaded_proposal;
+  legacy_maximum_reached, loaded_proposal, settling_check_failed;
 - actual adaptation/settling sweeps and completion flags;
 - acceptance estimates outside the target and zero-acceptance kernels in the
   final adaptation window and during settling (settling estimates accumulate
   over that whole phase);
 - legacy_rvalue_checked/passed: legacy, non-rank-normalized diagnostic from
   adaptive samples, never a production precision claim;
-- posterior_convergence_assessed: false, because BAT did not run that assessment.
+- settling_check_assessed and settling_check_passed for discarded draws
+  with the fixed proposal
+- posterior_convergence_assessed and posterior_convergence_passed for
+  retained production draws. Only interpret the pass flag after assessment.
+
+Optional rank diagnostics
+-------------------------
+Configure the engine before initialization. For example, with four cold chains:
+
+  model.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 120000);
+  model.SetNLag(2);
+  model.WriteMarkovChain("results/run.root", "RECREATE", true, false);
+  model.SetConvergenceChecks(100000, 100, "results/run_convergence.csv");
+
+The first 20000 settling sweeps are discarded without scoring. The final
+100000 sweeps yield 50000 draws per cold chain at lag 2. With the default
+settling cap, BAT checks every fifth such draw (10000 per chain). Settling
+is discarded in full. Production starts a separate check on all retained
+draws at lag 2. Fixed proposal reloads use their own warmup length. Use a
+fresh run with at least two cold chains and at least eight retained draws
+per cold chain in each phase.
+
+For every free parameter, BAT takes the larger of rank-normalized and folded
+rank-normalized split R-hat and requires it to be strictly below 1.01. Bulk
+ESS and tail ESS (minimum of the 5% and 95% indicator ESS) must both be at
+least the configured ESS per cold chain times the number of cold chains.
+Tied values receive average ranks. An odd central draw is dropped on splitting.
+A constant chain, nonfinite draw or undefined result fails the check. The
+calculation uses the original chain order at T=1, including rejected steps.
+The ESS threshold is a total across chains, not a separate estimate per chain.
+
+Failed settling saves any requested proposal and throws before production.
+A failed production check records a warning and leaves draws available.
+BAT clients should check GetPreRunStatus().posterior_convergence_assessed
+and .posterior_convergence_passed before using results. The legacy stopping
+counter and the adaptive R table have no bearing on the posterior verdict.
+Existing runs without SetConvergenceChecks report production as unassessed.
+Calling BCEngineMCMC::DiagnoseChains on a chain-major vector offers the same
+calculation for a single parameter offline.
+
+The fourth argument of SetConvergenceChecks, max_draws_per_chain, caps the
+settling sample. Zero selects 100 * ess_per_chain. An explicit cap must be at
+least 16 and at least twice ess_per_chain. For a longer window BAT checks
+every ceil(retained / cap)-th retained draw, aligned to include the last.
+The CSV gives the actual draws_per_chain and the stride after the configured
+lag. Estimated ESS can move in either direction under subsampling, and a
+fixed stride can miss periodic structure. Interpret the settling result
+only as a check of the sampled window.
+
+Production always reports stride 1. When writing the production chain, BAT
+flushes the ROOT tree and reads one free parameter at a time in cold-chain
+order. It skips any pre-run entries and checks the row count, phase and chain
+indices. A missing or unreadable sample raises an error and leaves production
+unassessed. The lag, histograms and chain output are unchanged by the cap.
+Clients can check BAT_HAS_FULL_PRODUCTION_CONVERGENCE in BCEngineMCMC.h or
+the CMake package. The four-argument signature alone also exists in an
+earlier implementation that subsampled production.
+
+The settling buffer uses at most 8 * free parameters * cold chains * cap
+bytes (240 MB for 150 parameters, 20 cold chains and a cap of 10000). The
+production calculation needs working memory proportional to all retained
+draws of one parameter. If chain output is disabled, small runs buffer all
+parameters in memory up to the same cap. Larger runs use a temporary file
+requiring 8 * free parameters * cold chains * retained draws per chain bytes
+of scratch space. BAT closes it automatically. No Python runtime is needed.
 
 Counts are parameter/slot pairs for factorized proposals, or joint-kernel/slot
 pairs for multivariate proposals. These are local proposal diagnostics. A
