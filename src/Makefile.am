@@ -23,7 +23,7 @@ if IS_DARWIN
 CREATE_SO_LINK = cd $(DESTDIR)$(libdir); rm -f libBAT.so; ln -s libBAT.dylib libBAT.so
 endif
 
-EXTRA_DIST = LinkDef.h
+EXTRA_DIST = LinkDef.h TargetConvergence.h
 
 library_includedir= $(includedir)/BAT
 

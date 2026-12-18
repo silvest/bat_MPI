@@ -2,6 +2,8 @@
 // Vehtari et al. (2021), doi:10.1214/20-BA1221. The ESS truncation follows
 // the initial positive/monotone sequence convention used by ArviZ.
 #include "BCEngineMCMC.h"
+#include "TargetConvergence.h"
+#include <set>
 #include <Math/QuantFuncMathCore.h>
 #include <TBranch.h>
 #include <TFile.h>
@@ -236,6 +238,46 @@ void BCEngineMCMC::SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per
     fWarmup.max_draws_per_chain = max_draws_per_chain;
 }
 
+void BCEngineMCMC::SetProductionPolicy(const ProductionPolicy& policy)
+{
+    if (fMCMCPhase != kUnsetPhase || !fMCMCStates.empty())
+        throw std::logic_error("Configure production checks before initialization");
+    fWarmup.production = policy;
+    ResetPreRunStatus();
+}
+
+void BCEngineMCMC::ValidateProductionPolicy() const
+{
+    const auto& policy = fWarmup.production;
+    if (policy.targets.empty()) {
+        if (policy.max_iterations || policy.check_interval || policy.ess_advisory)
+            throw std::invalid_argument("Production controls require a convergence target");
+        return;
+    }
+    if (!fWarmup.convergence_window)
+        throw std::invalid_argument("Targeted production requires convergence checks");
+    if (policy.max_iterations || policy.check_interval) {
+        if (policy.check_interval < GetNLag() || policy.max_iterations <= GetNIterationsRun() ||
+            policy.max_iterations > unsigned(std::numeric_limits<int>::max()) ||
+            policy.max_iterations / GetNLag() <= GetNIterationsRun() / GetNLag())
+            throw std::invalid_argument("Set an interval >= lag and a production limit allowing additional retained draws");
+    }
+    if (!(policy.interval_tolerance > 0. && policy.interval_tolerance <= 1.) ||
+        !(policy.scale_tolerance >= 0. && policy.scale_tolerance <= 1.))
+        throw std::invalid_argument("Invalid interval or scale tolerance");
+    std::set<std::string> seen;
+    for (const auto& target : policy.targets) {
+        unsigned matches = 0;
+        for (unsigned p = 0; p < GetNParameters(); ++p)
+            if (!GetParameter(p).Fixed() && GetParameter(p).GetName() == target.name) ++matches;
+        if (matches != 1 || target.name.empty() || !seen.insert(target.name).second)
+            throw std::invalid_argument("Expected a unique, free convergence target: " + target.name);
+        if (target.bins < 2 || target.lower > target.upper ||
+            !std::isfinite(target.lower) || !std::isfinite(target.upper))
+            throw std::invalid_argument("Invalid convergence axis for " + target.name);
+    }
+}
+
 BCEngineMCMC::DiagnosticDraws BCEngineMCMC::PrepareDiagnosticDraws(unsigned sweeps, bool production) const
 {
     if (!fWarmup.convergence_window) return {};
@@ -287,9 +329,12 @@ void BCEngineMCMC::RecordDiagnosticDraws(DiagnosticDraws& buffer, unsigned retai
         for (unsigned c = 0; c < cold; ++c)
             buffer.draws[p][c*size_t(buffer.capacity) + index] = fMCMCStates[c].parameters[p];
     }
-    if (buffer.spool && (index + 1 == buffer.capacity || retained + 1 == buffer.kept)) {
+    if (buffer.spool && index + 1 == buffer.capacity) {
         // Each block contains one contiguous run of chains per free parameter.
-        // The last block can be short. Do not write stale entries from the preceding block.
+        // A checkpoint never commits a partial block. Previous reads can
+        // leave the cursor in the middle of the file.
+        if (std::fseek(buffer.spool.get(), 0, SEEK_END))
+            throw std::runtime_error("Cannot append diagnostic block");
         for (const auto& column : buffer.draws) {
             if (column.empty()) continue;
             for (unsigned c = 0; c < cold; ++c)
@@ -305,8 +350,8 @@ void BCEngineMCMC::DiagnosticDraws::ReadSpoolColumn(std::vector<double>& column,
 {
     // The file is ordered by block, free parameter, cold chain, then draw.
     // Skip all preceding blocks and the preceding parameters of this block.
-    for (size_t start = 0; start < kept; start += capacity) {
-        const size_t count = std::min<size_t>(capacity, kept - start);
+    for (size_t start = 0; start + capacity <= kept; start += capacity) {
+        const size_t count = capacity;
         const size_t offset = (start * free_parameters + count * index) * chains;
         if (std::fseek(spool.get(), long(offset * sizeof(double)), SEEK_SET) != 0)
             throw std::runtime_error("Cannot seek to temporary production draws");
@@ -314,6 +359,13 @@ void BCEngineMCMC::DiagnosticDraws::ReadSpoolColumn(std::vector<double>& column,
             if (std::fread(column.data() + size_t(c)*kept + start, sizeof(double), count, spool.get()) != count)
                 throw std::runtime_error("Cannot read temporary production draws");
     }
+}
+
+void BCEngineMCMC::DiagnosticDraws::CopyTail(std::vector<double>& column, unsigned chains, unsigned p) const
+{
+    const size_t count = kept % capacity;
+    for (unsigned c = 0; c < chains; ++c)
+        std::copy_n(draws[p].begin() + size_t(c)*capacity, count, column.begin() + size_t(c+1)*kept - count);
 }
 
 void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool production)
@@ -337,13 +389,18 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
     } else if (buffer.spool) {
         if (std::fflush(buffer.spool.get()) != 0)
             throw std::runtime_error("Cannot flush temporary production draws");
-        buffer.draws.clear();
         column.resize(total);
     }
-    std::ostringstream rows;
-    rows.imbue(std::locale::classic());
-    rows << std::setprecision(17);
-    unsigned failed = 0, checked = 0;
+    const auto& policy = fWarmup.production;
+    const bool targeted = !policy.targets.empty();
+    std::map<std::string, const ConvergenceTarget*> targets;
+    for (const auto& t : policy.targets) targets.emplace(t.name, &t);
+    std::map<std::string, BATTarget::Histograms> histograms;
+    std::map<std::string, Values> slow;
+    std::vector<std::pair<std::string,RankDiagnostics>> results;
+    std::vector<std::string> high;
+    bool invalid = false, stuck = false, low_ess = false, persistent = false;
+    unsigned failed = 0;
     for (unsigned p = 0; p < GetNParameters(); ++p) {
         if (GetParameter(p).Fixed()) continue;
         const std::string& name = GetParameter(p).GetName();
@@ -354,45 +411,148 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
                 return true;
             });
         } else if (buffer.spool) {
-            buffer.ReadSpoolColumn(column, chains, GetNFreeParameters(), checked);
+            buffer.ReadSpoolColumn(column, chains, GetNFreeParameters(), results.size());
+            buffer.CopyTail(column, chains, p);
+        } else if (buffer.kept < buffer.capacity) {
+            column.resize(total);
+            buffer.CopyTail(column, chains, p);
         }
-        const auto d = DiagnoseChains(column.empty() ? buffer.draws[p] : column, chains, fWarmup.ess_per_chain);
-        ++checked;
+        const Values& draws = column.empty() ? buffer.draws[p] : column;
+        results.emplace_back(name, DiagnoseChains(draws, chains, fWarmup.ess_per_chain));
+        const auto& d = results.back().second;
         if (!d.Passed()) {
             ++failed;
             BCLog::OutWarning(Form("%s: %s failed %s (rank split R-hat %.7g, bulk ESS %.6g, tail ESS %.6g)",
                 phase, name.c_str(), d.reason.c_str(), d.rhat, d.ess_bulk, d.ess_tail));
         }
-        rows << phase << ',' << csvName(name) << ',' << chains << ',' << buffer.kept
-             << ',' << GetNLag() << ',' << buffer.stride << ',' << d.rhat << ',' << d.ess_bulk << ',' << d.ess_tail
-             << ',' << rhat_limit << ',' << double(chains)*fWarmup.ess_per_chain << ','
-             << d.Passed() << ',' << d.reason << '\n';
-    }
-    if (!checked) throw std::logic_error("No free parameter was checked");
-    BCLog::OutSummary(Form(" --> %s diagnostics: %s (%u of %u failed, rank split R-hat < %.3g, bulk and tail ESS >= %.0f).",
-        phase, failed ? "FAILED" : "passed", failed, checked, rhat_limit, double(chains)*fWarmup.ess_per_chain));
-    if (!production) fWarmup.settling_rows = rows.str();
-    if (!fWarmup.convergence_output.empty()) {
-        const std::string header = "phase,parameter,chains,draws_per_chain,lag,stride,rhat,ess_bulk,ess_tail,rhat_limit,min_ess,passed,reason\n";
-        WriteStatusFile(fWarmup.convergence_output, header + fWarmup.settling_rows + (production ? rows.str() : ""));
-    }
-    auto& s = fWarmup.status;
-    if (production) {
-        s.posterior_convergence_assessed = true;
-        s.posterior_convergence_passed = !failed;
-        UpdatePreRunStatusOutput();
-    } else {
-        s.settling_check_assessed = true;
-        s.settling_check_passed = !failed;
-        if (failed) {
-            s.stage = "failed";
-            s.stop_reason = "settling_check_failed";
+        if (!targeted) continue;
+        if (d.reason == "stuck_chain") { stuck = true; continue; }
+        if (!std::isfinite(d.rhat) || !std::isfinite(d.ess_bulk) || !std::isfinite(d.ess_tail)) {
+            invalid = true;
+            continue;
+        }
+        const auto it = targets.find(name);
+        if (it == targets.end()) {
+            if (production && !d.Passed()) {
+                auto& means = slow[name];
+                for (unsigned c = 0; c < chains; ++c) {
+                    const auto first = draws.begin() + size_t(c)*buffer.kept;
+                    means.push_back(std::accumulate(first, first+buffer.kept, 0.L)/buffer.kept);
+                }
+            }
+            continue;
+        }
+        if (d.rhat >= rhat_limit) {
+            high.push_back(name);
+            const auto& prev = fWarmup.high_rhat;
+            persistent |= std::find(prev.begin(), prev.end(), name) != prev.end();
+        }
+        low_ess |= std::min(d.ess_bulk,d.ess_tail) < double(chains)*fWarmup.ess_per_chain;
+        if (production) {
+            auto axis = *it->second;
+            ResolveConvergenceAxis(axis);
+            if (axis.bins < 2 || axis.lower > axis.upper ||
+                !std::isfinite(axis.lower) || !std::isfinite(axis.upper))
+                throw std::runtime_error("Invalid reporting axis for " + name);
+            histograms.emplace(name, BATTarget::Histograms(draws, chains, axis));
         }
     }
+    if (results.empty()) throw std::logic_error("No free parameter was checked");
+    std::map<std::string,BATTarget::Stability> scores;
+    bool stable = true, clipped = false, fragmentation = false;
+    for (const auto& entry : histograms) {
+        auto& score = scores[entry.first];
+        score = entry.second.assess(policy, slow);
+        if (score.outside)
+            BCLog::OutWarning(Form("%s: %zu draws outside the reporting histogram", entry.first.c_str(), score.outside));
+        if (!score.passed())
+            BCLog::OutWarning(Form("%s: unstable HPD regions (%s, topology %d, gaps %.4g / %.4g, scale %.4g)",
+                entry.first.c_str(), score.worst.c_str(), int(score.topology), score.gap68, score.gap95, score.scale_gap));
+        else if (score.topology)
+            BCLog::OutWarning(entry.first + ": a split sample has a one-bin gap in a connected pooled HPD region.");
+        stable &= score.passed();
+        clipped |= score.clipped;
+        fragmentation |= score.topology;
+        // A completely clipped sample can also leave a split with no
+        // visible bins. Point the user to the reporting axis in that case.
+        invalid |= score.invalid && !score.clipped;
+    }
+    auto& s = fWarmup.status;
+    s.targeted = targeted;
+    // A non-finite diagnostic or a frozen parameter is never a nuisance warning.
+    const bool healthy = !invalid && !stuck && high.empty();
+    const bool accept = targeted ? healthy && stable && (!production || !low_ess || policy.ess_advisory) : !failed;
+    if (production) {
+        ++s.production_checks;
+        s.production_sweeps = fMCMCCurrentIteration;
+        s.nuisance_failures = slow.size();
+        s.production_accepted = accept;
+        if (accept) s.production_decision = (failed || fragmentation) ? "accepted_with_warnings" : "accepted";
+        else if (!targeted) s.production_decision = "failed";
+        else if (invalid) s.production_decision = "invalid";
+        else if (clipped) s.production_decision = "review_range";
+        else if (stuck || persistent) s.production_decision = "retune";
+        else if (s.production_sweeps / GetNLag() < policy.max_iterations / GetNLag())
+            s.production_decision = "continue";
+        else s.production_decision = high.empty() ? "limit_reached" : "retune";
+        fWarmup.high_rhat = high;
+        s.posterior_convergence_assessed = s.production_decision != "continue";
+        s.posterior_convergence_passed = s.posterior_convergence_assessed && !failed && stable;
+    } else {
+        s.settling_check_assessed = true;
+        s.settling_check_passed = accept;
+        if (!accept) {
+            s.stage = "failed";
+            s.stop_reason = "settling_check_failed";
+            if (targeted) s.production_decision = invalid ? "invalid" : "retune";
+        }
+    }
+
+    std::ostringstream rows;
+    rows.imbue(std::locale::classic());
+    rows << std::setprecision(17);
+    const bool interim = production && !s.posterior_convergence_assessed;
+    for (const auto& item : results) {
+        const auto& name = item.first;
+        const auto& d = item.second;
+        rows << (interim ? "checkpoint" : phase) << ',' << csvName(name) << ',' << chains << ',' << buffer.kept
+             << ',' << GetNLag() << ',' << buffer.stride << ',' << d.rhat << ',' << d.ess_bulk << ',' << d.ess_tail
+             << ',' << rhat_limit << ',' << double(chains)*fWarmup.ess_per_chain << ','
+             << d.Passed() << ',' << d.reason;
+        if (targeted) {
+            rows << ',' << targets.count(name) << ',' << s.production_checks << ',' << s.production_decision;
+            const auto found = scores.find(name);
+            if (found != scores.end()) {
+                const auto& z = found->second;
+                const auto& h = histograms.at(name);
+                rows << ',' << z.passed() << ',' << z.gap68 << ',' << z.gap95 << ',' << z.scale_gap
+                     << ',' << z.topology << ',' << z.outside << ',' << csvName(z.worst)
+                     << ',' << z.zero_changed << ',' << z.clipped << ',' << z.incompatible
+                     << ',' << h.lower << ',' << h.lower + h.width*h.pooled.size() << ',' << h.pooled.size();
+                BCLog::OutSummary(Form(" --> Check %u at %u sweeps: %s, R-hat %.6g, bulk/tail ESS %.5g/%.5g, "
+                    "HPD gaps %.4g/%.4g, scale gap %.4g, worst split %s.",
+                    s.production_checks, s.production_sweeps, name.c_str(), d.rhat, d.ess_bulk, d.ess_tail,
+                    z.gap68, z.gap95, z.scale_gap, z.worst.c_str()));
+            } else rows << ",,,,,,,,,,,,,";
+        }
+        rows << '\n';
+    }
+    BCLog::OutSummary(Form(" --> %s diagnostics: %s (%u of %zu failed rank or ESS checks, rank split R-hat < %.3g, bulk and tail ESS >= %.0f).",
+        phase, production ? s.production_decision.c_str() : (accept ? "passed" : "FAILED"),
+        failed, results.size(), rhat_limit, double(chains)*fWarmup.ess_per_chain));
+    if (!fWarmup.convergence_output.empty()) {
+        std::string header = "phase,parameter,chains,draws_per_chain,lag,stride,rhat,ess_bulk,ess_tail,rhat_limit,min_ess,passed,reason";
+        if (targeted) header += ",target,check,decision,stable,gap68,gap95,scale_gap,topology_changed,outside,worst_split,zero95_changed,clipped,incompatible_regions,axis_min,axis_max,axis_bins";
+        // Keep only the settling rows and the latest complete production snapshot.
+        // This bounds memory and avoids quadratic log growth on long runs.
+        if (!production) fWarmup.settling_rows = rows.str();
+        WriteStatusFile(fWarmup.convergence_output, header + "\n" + fWarmup.settling_rows + (production ? rows.str() : ""));
+    }
+    if (production) UpdatePreRunStatusOutput();
 }
 
 void BCEngineMCMC::CheckSettlingResult() const
 {
     if (fWarmup.convergence_window && !fWarmup.status.settling_check_passed)
-        throw std::runtime_error("Fixed-proposal settling did not pass the rank R-hat and ESS checks. Production was not started.");
+        throw std::runtime_error("Fixed-proposal settling failed the convergence checks. Production was not started.");
 }

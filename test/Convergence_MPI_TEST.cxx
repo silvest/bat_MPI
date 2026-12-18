@@ -1,6 +1,7 @@
 // Numerical references and isolation of the two cold-chain checks.
 #include <BAT/BCModel.h>
 #include <BAT/BCLog.h>
+#include "../src/TargetConvergence.h"
 #include <TFile.h>
 #include <TTree.h>
 #include <mpi.h>
@@ -265,6 +266,182 @@ static void lifecycle()
     check(!reload.GetPreRunStatus().posterior_convergence_assessed, "stale verdict survived reset");
 }
 
+// An explicit target lets finite nuisance diagnostics warn, but never hides
+// chain disagreement, frozen nuisances, or a changing marginal.
+class PolicyFixture : public Model {
+public:
+    PolicyFixture() : Model(1002)
+    {
+        AddParameter("y", -5., 5.);
+        SetPriorConstantAll();
+        SetProductionPolicy(settings());
+    }
+    static ProductionPolicy settings()
+    {
+        ProductionPolicy policy;
+        policy.targets.emplace_back("x");
+        policy.targets.back().bins = 10;
+        policy.check_interval = 1002;
+        policy.max_iterations = 3006;
+        return policy;
+    }
+    void evaluate(const std::vector<double>& x, const std::vector<double>& y, unsigned checkNumber,
+                  bool production = true)
+    {
+        ValidateProductionPolicy();
+        DiagnosticDraws b;
+        b.capacity = b.kept = x.size()/4;
+        b.draws = {x, {}, y};
+        fMCMCCurrentIteration = int(checkNumber * 1002);
+        AssessDiagnosticDraws(b, production);
+    }
+    void validate() { ValidateProductionPolicy(); }
+};
+
+static void testRegions()
+{
+    using namespace BATTarget;
+    Policy policy;
+    policy.scale_tolerance = .05;
+    const Regions pooled(Counts(20,1), -10., 1.);
+    auto split = pooled;
+    auto compare = [&](const Regions& ref, const Regions& other) {
+        Stability s;
+        s.compare(ref, ref, other, policy, "time");
+        return s;
+    };
+    split.one = {-10., -4., -3., 10.};
+    auto narrow = compare(pooled, split);
+    check(narrow.topology && !narrow.incompatible && narrow.passed(), "one-bin fragmentation vetoed");
+    check(!compare(split, pooled).passed(), "pooled components were merged");
+    split.one = {-10., -4., -2., 10.};
+    check(compare(pooled, split).incompatible, "material split ignored");
+    auto shifted = split;
+    shifted.one = {-10., 1., 3., 10.};
+    check(!compare(split, shifted).passed(), "movement of internal endpoints ignored");
+    split = pooled;
+    split.two = {-10., -.5, .5, 10.};
+    check(!compare(pooled, split).passed() && compare(pooled, split).zero_changed,
+          "one-bin change in zero inclusion ignored");
+    split.two = {-9., 9.};
+    check(!compare(pooled, split).passed() && compare(pooled, split).scale_gap > .05,
+          "scale bound change ignored");
+    Target target("x");
+    target.lower = -1.;
+    target.upper = 1.;
+    target.bins = 2;
+    Values draws(200, 0.25);
+    draws[0] = 2.;
+    auto tail = Histograms(draws, 2, target).assess(policy, {});
+    check(tail.outside == 1 && tail.passed(), "isolated outlier blocked production");
+    std::fill_n(draws.begin(), 20, 2.);
+    auto clipped = Histograms(draws, 2, target).assess(policy, {});
+    check(clipped.clipped && !clipped.passed(), "clipped 95% region accepted");
+}
+
+static void testPolicy()
+{
+    auto x = fixture(false,false), drift = fixture(true,false);
+    PolicyFixture model;
+    auto policy = PolicyFixture::settings();
+    model.evaluate(x,drift,1);
+    check(model.GetPreRunStatus().production_decision=="continue" &&
+          read("check_rank.csv").find("continue,0,") != std::string::npos,
+          "changing disconnected intervals passed despite stable target rank");
+    // Coarsen this deliberately flat fixture to isolate the nuisance and ESS decisions.
+    policy.targets[0].bins = 2;
+    model.SetProductionPolicy(policy);
+    model.evaluate(x,drift,0,false);
+    check(model.GetPreRunStatus().settling_check_passed, "nuisance blocked settling");
+    model.evaluate(x,drift,1);
+    auto s = model.GetPreRunStatus();
+    check(s.production_accepted && !s.posterior_convergence_passed && s.nuisance_failures == 1 &&
+          s.production_decision == "accepted_with_warnings", "wrong marginal or joint verdict");
+    model.SetProductionPolicy(policy);
+    model.evaluate(drift,x,1);
+    check(model.GetPreRunStatus().production_decision=="continue" &&
+          !model.GetPreRunStatus().posterior_convergence_assessed, "premature verdict");
+    model.evaluate(drift,x,2);
+    check(model.GetPreRunStatus().production_decision=="retune", "persisting target disagreement ignored");
+    model.SetProductionPolicy(policy);
+    model.SetConvergenceChecks(16000,1000);
+    model.evaluate(x,x,1);
+    check(model.GetPreRunStatus().production_decision=="continue","short ESS did not extend");
+    model.evaluate(x,x,3);
+    check(model.GetPreRunStatus().production_decision=="limit_reached","budget not respected");
+    policy.ess_advisory = true;
+    model.SetProductionPolicy(policy);
+    model.evaluate(x,x,1);
+    check(model.GetPreRunStatus().production_accepted && !model.GetPreRunStatus().posterior_convergence_passed,
+          "advisory ESS policy ignored");
+    auto frozen = x;
+    std::fill(frozen.begin(),frozen.begin()+501,2.);
+    model.evaluate(x,frozen,2);
+    check(model.GetPreRunStatus().production_decision=="retune","stuck nuisance treated as advisory");
+    frozen[1] = std::numeric_limits<double>::quiet_NaN();
+    model.evaluate(x,frozen,3);
+    check(model.GetPreRunStatus().production_decision=="invalid","nonfinite nuisance treated as advisory");
+    for (auto name : {"fixed", "unknown", "x"}) {
+        auto wrong = policy;
+        wrong.targets.emplace_back(name);
+        model.SetProductionPolicy(wrong);
+        bool rejected = false;
+        try { model.validate(); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        check(rejected, "invalid target accepted");
+    }
+}
+
+// Exercise ROOT while it is still live, temporary storage with a partial
+// block at the first checkpoint, and a memory-only buffer larger than that
+// checkpoint. A reference run with the same seed must give identical draws.
+static void testExtension()
+{
+    std::string reference;
+    std::vector<double> saved;
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        OutputModel m;
+        if (mode) {
+            m.SetNIterationsRun(401); // not a multiple of the lag
+            m.SetConvergenceChecks(16000,500,"check_rank.csv",mode==3 ? 10000 : 1000);
+            auto policy = PolicyFixture::settings();
+            policy.check_interval = 11602;
+            policy.max_iterations = 12003;
+            policy.targets[0].lower = -5.;
+            policy.targets[0].upper = 5.;
+            policy.interval_tolerance = 1.;
+            m.SetProductionPolicy(policy);
+        }
+        if (mode < 2) m.WriteMarkovChain("check_extend.root","RECREATE",true,false);
+        m.MarginalizeAll(BCIntegrate::kMargMetropolis);
+        const auto& s = m.GetPreRunStatus();
+        check(m.callbacks==6001 && m.GetStatistics().n_samples==4*6001,"lost or duplicated retained draws");
+        if (mode) {
+            check(s.production_checks==2 && s.production_sweeps==12003 && s.production_accepted,
+                  "extension failed to recover");
+            const auto report = read("check_rank.csv");
+            const auto finalRows = report.substr(report.find("production,"));
+            if (mode == 1) reference = finalRows;
+            else check(finalRows == reference,"checkpoint storage changed production diagnostics");
+        }
+        if (mode < 2) {
+            m.CloseOutputFile();
+            TFile file("check_extend.root","READ");
+            TTree* tree = nullptr;
+            file.GetObject("rank_check_mcmc",tree);
+            check(tree && tree->GetEntries()==4*6001,"checkpoint duplicated ROOT entries");
+            double x=0., y=0.;
+            tree->SetBranchAddress("x",&x);
+            tree->SetBranchAddress("y",&y);
+            for (Long64_t i=0; i<tree->GetEntries(); ++i) {
+                check(tree->GetEntry(i)>0,"cannot read extended chain");
+                if (!mode) { saved.push_back(x); saved.push_back(y); }
+                else check(saved.at(2*i)==x && saved.at(2*i+1)==y, "extension changed the chain trajectory");
+            }
+        }
+    }
+}
+
 int main(int argc, char** argv)
 {
     MPI_Init(&argc, &argv);
@@ -274,6 +451,9 @@ int main(int argc, char** argv)
         numerical();
         lifecycle();
         checkOutput();
+        testRegions();
+        testPolicy();
+        testExtension();
         std::cout << "Rank, folded rank, bulk/tail ESS and independent cold-chain phases passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

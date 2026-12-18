@@ -79,3 +79,19 @@ and limitations; completing warmup does not establish posterior convergence.
 Smooth scale adaptation is independently selectable with `SetScaleAdaptation`;
 legacy scale updates remain the default. See the diagnostic documentation for
 the diminishing log-scale rule and recorded comparison settings.
+
+For selected one-dimensional marginals, call `SetConvergenceChecks` and
+`SetProductionPolicy` before initialization. Supply exact free parameter names
+in `ProductionPolicy::targets` and optional equal-width histogram axes.
+`SetNIterationsRun()` sets the first check. Positive `check_interval` and
+`max_iterations` enable cumulative fixed-proposal extensions up to the latter
+total per chain. With empty targets the original all-parameter check applies.
+
+Each checkpoint checks the selected rank R-hat, bulk and tail ESS, and
+68.27% and 95.45% highest-density regions across time and across chains
+grouped by each flagged nuisance. ESS can be advisory. Frozen chains and
+undefined diagnostics always fail. See `GetPreRunStatus().production_decision`
+and `production_accepted` for the selected marginals. The separate
+`posterior_convergence_passed` includes the strict checks on every parameter.
+On `retune`, use a saved proposal for a new adaptation and discarded settling
+phase in a fresh run. Never pool production from different attempts.

@@ -70,6 +70,8 @@ class BCDisjointFlatPrior;
 #define BAT_HAS_CONVERGENCE_CHECKS 1
 /** All retained production draws are checked, including histogram-only runs. */
 #define BAT_HAS_FULL_PRODUCTION_CONVERGENCE 1
+/** Bounded, fixed-kernel production with explicit marginal targets. */
+#define BAT_HAS_TARGET_CONVERGENCE 1
 
 // ---------------------------------------------------------
 
@@ -625,6 +627,10 @@ public:
         bool legacy_rvalue_checked = false, legacy_rvalue_passed = false;
         bool settling_check_assessed = false, settling_check_passed = false;
         bool posterior_convergence_assessed = false, posterior_convergence_passed = false;
+        // A marginal decision must never be reported as a joint pass.
+        bool targeted = false, production_accepted = false;
+        unsigned production_sweeps = 0, production_checks = 0, nuisance_failures = 0;
+        std::string production_decision = "not_assessed";
         bool temperature_adaptation = false, temperatures_frozen = true;
         unsigned temperature_updates = 0, last_temperature_update = 0;
         bool replica_reseeding = false;
@@ -669,6 +675,27 @@ public:
      * An explicit cap must be at least 16 and at least 2 * ess_per_chain. */
     void SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per_chain = 100,
                               const std::string& output = "", unsigned max_draws_per_chain = 0);
+    /** Opt in after SetConvergenceChecks. Run at least GetNIterationsRun()
+     * sweeps, then extend by check_interval up to max_iterations. Check
+     * cumulative cold draws without resetting chains, statistics or lag.
+     * Exact free-parameter names only. Equal axis bounds select the observed
+     * range. With no targets the original all-parameter policy applies. */
+    struct ConvergenceTarget {
+        std::string name;
+        unsigned bins = 100;
+        double lower = 0., upper = 0.;
+        explicit ConvergenceTarget(const std::string& parameter) : name(parameter) {}
+    };
+    struct ProductionPolicy {
+        std::vector<ConvergenceTarget> targets;
+        unsigned check_interval = 0, max_iterations = 0;
+        bool ess_advisory = false;
+        // Maximum endpoint shift as a fraction of the pooled HPD span.
+        double interval_tolerance = 0.10;
+        // Optional relative tolerance on 1/sqrt(max |95% endpoint|).
+        double scale_tolerance = 0.;
+    };
+    void SetProductionPolicy(const ProductionPolicy& policy);
     struct RankDiagnostics {
         double rhat = std::numeric_limits<double>::quiet_NaN();
         double ess_bulk = std::numeric_limits<double>::quiet_NaN();
@@ -2577,6 +2604,8 @@ protected:
         std::string output;
         unsigned convergence_window = 0, ess_per_chain = 100, max_draws_per_chain = 0;
         std::string convergence_output, settling_rows;
+        ProductionPolicy production;
+        std::vector<std::string> high_rhat;
         PreRunStatus status;
     } fWarmup;
     // Joint proposals, if selected, except during a prerun's factorized phase. Once the
@@ -2600,6 +2629,7 @@ protected:
         Long64_t first_entry = -1;
         std::unique_ptr<std::FILE, decltype(&std::fclose)> spool{nullptr, &std::fclose};
         bool empty() const { return !kept; }
+        void CopyTail(std::vector<double>& column, unsigned chains, unsigned p) const;
         void ReadSpoolColumn(std::vector<double>& column, unsigned chains,
                              unsigned free_parameters, unsigned index) const;
     };
@@ -2607,6 +2637,10 @@ protected:
     /** retained: 0-based index of the retained (post-lag) draw within the phase. */
     void RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned retained) const;
     void AssessDiagnosticDraws(DiagnosticDraws& draws, bool production);
+    void ValidateProductionPolicy() const;
+    /** A derived engine can provide its current reporting axis, including
+     * limits determined from buffered production draws, at each checkpoint. */
+    virtual void ResolveConvergenceAxis(ConvergenceTarget&) {}
     void CheckSettlingResult() const;
     static void WriteStatusFile(const std::string& filename, const std::string& contents);
 

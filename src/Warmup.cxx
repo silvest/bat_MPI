@@ -176,6 +176,8 @@ void BCEngineMCMC::ResetPreRunStatus()
 {
     fWarmup.status = PreRunStatus();
     fWarmup.settling_rows.clear();
+    fWarmup.high_rhat.clear();
+    fWarmup.status.targeted = !fWarmup.production.targets.empty();
     fWarmup.status.policy = fWarmup.policy;
     fWarmup.status.scale_adaptation = fWarmup.scale_adaptation;
     fWarmup.status.scale_target = fWarmup.scale_target;
@@ -204,7 +206,8 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
            "adaptation_efficiency_outliers,adaptation_zero_acceptance,settling_efficiency_outliers,settling_zero_acceptance,"
            "legacy_rvalue_checked,legacy_rvalue_passed,posterior_convergence_assessed,scale_adaptation,scale_target,scale_gain,scale_decay,scale_max_log_step,factorized_scale_updates,joint_scale_updates,temperature_adaptation,temperature_updates,last_temperature_update,temperatures_frozen,"
            "replica_reseeding,replica_reseeds,last_replica_reseed,chain_reseeding,chain_reseeds,last_chain_reseed,"
-           "settling_check_assessed,settling_check_passed,posterior_convergence_passed\n"
+           "settling_check_assessed,settling_check_passed,posterior_convergence_passed,"
+           "targeted,production_sweeps,production_checks,nuisance_failures,production_accepted,production_decision\n"
         << (s.policy == kPreRunStaged ? "staged" : "legacy") << ',' << s.stage << ',' << s.stop_reason << ','
         << s.adaptation_sweeps << ',' << s.settling_sweeps << ',' << s.adaptation_complete << ','
         << s.settling_complete << ',' << s.proposal_loaded << ',' << s.adaptation_efficiency_outliers << ','
@@ -216,7 +219,9 @@ void BCEngineMCMC::WritePreRunStatus(const std::string& filename) const
         << s.temperature_updates << ',' << s.last_temperature_update << ',' << s.temperatures_frozen << ','
         << s.replica_reseeding << ',' << s.replica_reseeds << ',' << s.last_replica_reseed << ','
         << s.chain_reseeding << ',' << s.chain_reseeds << ',' << s.last_chain_reseed << ','
-        << s.settling_check_assessed << ',' << s.settling_check_passed << ',' << s.posterior_convergence_passed << '\n';
+        << s.settling_check_assessed << ',' << s.settling_check_passed << ',' << s.posterior_convergence_passed << ','
+        << s.targeted << ',' << s.production_sweeps << ',' << s.production_checks << ',' << s.nuisance_failures << ','
+        << s.production_accepted << ',' << s.production_decision << '\n';
     if (!out) throw std::runtime_error("Cannot format warmup status: " + filename);
     WriteStatusFile(filename, out.str());
 }

@@ -405,7 +405,7 @@ libBAT_la_LIBADD = $(ROOTLIBS) $(am__append_1)
 AM_LDFLAGS = -O
 AM_SOFLAGS = -shared
 @IS_DARWIN_TRUE@CREATE_SO_LINK = cd $(DESTDIR)$(libdir); rm -f libBAT.so; ln -s libBAT.dylib libBAT.so
-EXTRA_DIST = LinkDef.h $(incs:%.h=$(top_srcdir)/BAT/%.h)
+EXTRA_DIST = LinkDef.h TargetConvergence.h $(incs:%.h=$(top_srcdir)/BAT/%.h)
 library_includedir = $(includedir)/BAT
 
 # cling >6.08 requires headers in order of least dependency. The 1st
