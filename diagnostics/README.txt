@@ -391,15 +391,16 @@ Configure the engine before initialization. For example, with four cold chains:
 
   model.SetPreRunPolicy(BCEngineMCMC::kPreRunStaged, 120000);
   model.SetNLag(2);
+  model.WriteMarkovChain("results/run.root", "RECREATE", true, false);
   model.SetConvergenceChecks(100000, 100, "results/run_convergence.csv");
 
-The first 20000 fixed-kernel sweeps are discarded without scoring. The last
-100000 are checked once, retaining every second sweep within this window.
-The entire settling phase is discarded. The same check is applied independently
-to every retained production draw, starting with empty buffers. Fixed reloads
-use their own warmup length. Use a fresh run and at least two cold chains.
-SetNLag also controls the production chain written to disk. At least eight
-retained draws per cold chain are required in each phase.
+The first 20000 settling sweeps are discarded without scoring. The final
+100000 sweeps yield 50000 draws per cold chain at lag 2. With the default
+settling cap, BAT checks every fifth such draw (10000 per chain). Settling
+is discarded in full. Production starts a separate check on all retained
+draws at lag 2. Fixed proposal reloads use their own warmup length. Use a
+fresh run with at least two cold chains and at least eight retained draws
+per cold chain in each phase.
 
 For every free parameter, BAT takes the larger of rank-normalized and folded
 rank-normalized split R-hat and requires it to be strictly below 1.01. Bulk
@@ -419,25 +420,28 @@ Existing runs without SetConvergenceChecks report production as unassessed.
 Calling BCEngineMCMC::DiagnoseChains on a chain-major vector offers the same
 calculation for a single parameter offline.
 
-Each phase diagnoses at most max_draws_per_chain draws per cold chain, the
-optional fourth argument of SetConvergenceChecks (0, the default, means
-100 * ess_per_chain). A longer phase keeps every stride-th retained draw,
-stride = ceil(retained / cap), aligned so that the last draw is included;
-between cap/2 and cap draws per chain remain. For a stationary chain the
-full-chain mean averages the stride interleaved subsample means, so thinning
-cannot raise the true ESS: a pass on the subsample implies the ESS threshold
-for all retained draws. Split R-hat estimates the same quantity with slightly
-more noise. The convergence CSV reports the diagnosed draws_per_chain and the
-stride, and the log states the buffer size. An explicit cap must be at least
-16 and at least twice ess_per_chain. Thinning applies only to the diagnostic
-buffer: histograms, statistics and the chains written to disk keep every
-retained draw.
+The fourth argument of SetConvergenceChecks, max_draws_per_chain, caps the
+settling sample. Zero selects 100 * ess_per_chain. An explicit cap must be at
+least 16 and at least twice ess_per_chain. For a longer window BAT checks
+every ceil(retained / cap)-th retained draw, aligned to include the last.
+The CSV gives the actual draws_per_chain and the stride after the configured
+lag. Estimated ESS can move in either direction under subsampling, and a
+fixed stride can miss periodic structure. Interpret the settling result
+only as a check of the sampled window.
 
-The buffer requires 8 * free parameters * cold chains * diagnosed draws per
-chain bytes, plus temporary storage for one parameter that scales with the
-same draws. With the default cap of 10000, 150 free parameters and 20 cold
-chains need about 240 MB, independent of the run length. Settling and
-production buffers are allocated separately. No Python runtime is needed by BAT.
+Production always reports stride 1. When writing the production chain, BAT
+flushes the ROOT tree and reads one free parameter at a time in cold-chain
+order. It skips any pre-run entries and checks the row count, phase and chain
+indices. A missing or unreadable sample raises an error and leaves production
+unassessed. The lag, histograms and chain output are unchanged by the cap.
+
+The settling buffer uses at most 8 * free parameters * cold chains * cap
+bytes (240 MB for 150 parameters, 20 cold chains and a cap of 10000). The
+production calculation needs working memory proportional to all retained
+draws of one parameter. If chain output is disabled, small runs buffer all
+parameters in memory up to the same cap. Larger runs use a temporary file
+requiring 8 * free parameters * cold chains * retained draws per chain bytes
+of scratch space. BAT closes it automatically. No Python runtime is needed.
 
 Counts are parameter/slot pairs for factorized proposals, or joint-kernel/slot
 pairs for multivariate proposals. These are local proposal diagnostics. A

@@ -3,6 +3,9 @@
 // the initial positive/monotone sequence convention used by ArviZ.
 #include "BCEngineMCMC.h"
 #include <Math/QuantFuncMathCore.h>
+#include <TBranch.h>
+#include <TFile.h>
+#include <TTree.h>
 #include <algorithm>
 #include <cmath>
 #include <complex>
@@ -136,6 +139,26 @@ std::string csvName(const std::string& name)
     }
     return quoted + '"';
 }
+
+// Read just one scalar branch of the live output tree. Keep the writer's
+// bindings and restore its last value, including on an incomplete read.
+template <typename T, typename Consume>
+void readColumn(TTree& tree, Long64_t first, const std::string& name, T& value, Consume consume)
+{
+    TBranch* branch = tree.GetBranch(name.c_str());
+    if (!branch || static_cast<void*>(branch->GetAddress()) != &value ||
+        branch->GetEntries() != tree.GetEntries())
+        throw std::runtime_error("Missing or inconsistent production branch: " + name);
+    const T saved = value;
+    const Long64_t end = tree.GetEntries();
+    for (Long64_t entry = first; entry < end; ++entry) {
+        if (branch->GetEntry(entry) <= 0 || !consume(entry - first, value)) {
+            value = saved;
+            throw std::runtime_error("Invalid production entry in branch " + name);
+        }
+    }
+    value = saved;
+}
 }
 
 BCEngineMCMC::RankDiagnostics BCEngineMCMC::DiagnoseChains(
@@ -206,14 +229,14 @@ void BCEngineMCMC::SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per
     // eight and 2 * ess_per_chain guarantees at least ess_per_chain.
     if (window_sweeps && max_draws_per_chain &&
         max_draws_per_chain < std::max<unsigned long long>(16, 2ull * ess_per_chain))
-        throw std::invalid_argument("The diagnosed draws per cold chain must be at least 16 and twice the ESS target per cold chain");
+        throw std::invalid_argument("The settling cap must be at least 16 and at least twice the ESS target per cold chain");
     fWarmup.convergence_window = window_sweeps;
     fWarmup.ess_per_chain = ess_per_chain;
     fWarmup.convergence_output = output;
     fWarmup.max_draws_per_chain = max_draws_per_chain;
 }
 
-BCEngineMCMC::DiagnosticDraws BCEngineMCMC::PrepareDiagnosticDraws(unsigned sweeps) const
+BCEngineMCMC::DiagnosticDraws BCEngineMCMC::PrepareDiagnosticDraws(unsigned sweeps, bool production) const
 {
     if (!fWarmup.convergence_window) return {};
     const unsigned retained = sweeps / GetNLag();
@@ -222,43 +245,118 @@ BCEngineMCMC::DiagnosticDraws BCEngineMCMC::PrepareDiagnosticDraws(unsigned swee
     const unsigned cap = fWarmup.max_draws_per_chain ? fWarmup.max_draws_per_chain :
         unsigned(std::min<unsigned long long>(std::numeric_limits<unsigned>::max(), 100ull * fWarmup.ess_per_chain));
     DiagnosticDraws buffer;
-    buffer.stride = retained / cap + (retained % cap != 0);
+    if (production && fMCMCFlagWriteChainToFile) {
+        if (!fMCMCTree || !fMCMCTree->GetCurrentFile())
+            throw std::runtime_error("Missing ROOT output tree for production convergence checks");
+        // A pre-run may already have written entries into the same tree.
+        buffer.first_entry = fMCMCTree->GetEntries();
+        buffer.kept = retained;
+        BCLog::OutSummary(Form(" --> Checking all %u retained production draws per cold chain from ROOT.", retained));
+        return buffer;
+    }
+    if (!production)
+        buffer.stride = retained / cap + (retained % cap != 0);
     buffer.kept = retained / buffer.stride;
     buffer.offset = retained - buffer.kept * buffer.stride;
+    buffer.capacity = std::min(cap, buffer.kept);
+    // Runs without chain output use one temporary file for all free parameters.
+    if (buffer.kept > buffer.capacity) {
+        if (std::numeric_limits<long>::max() / sizeof(double) / retained / GetNColdChains() < GetNFreeParameters())
+            throw std::length_error("Production draws exceed temporary file offsets. Enable ROOT chain output.");
+        buffer.spool.reset(std::tmpfile());
+        if (!buffer.spool)
+            throw std::runtime_error("Cannot create temporary file for production convergence checks");
+        BCLog::OutSummary(" --> Buffering production draws in temporary storage for the full check.");
+    }
     buffer.draws.resize(GetNParameters());
     for (unsigned p = 0; p < GetNParameters(); ++p)
-        if (!GetParameter(p).Fixed()) buffer.draws[p].resize(size_t(buffer.kept) * GetNColdChains());
-    const double megabytes = 8e-6 * buffer.kept * GetNColdChains() * GetNFreeParameters();
-    BCLog::OutSummary(Form(" --> Rank diagnostics buffer: %u of %u retained draws per cold chain (stride %u), %.1f MB.",
-        buffer.kept, retained, buffer.stride, megabytes));
+        if (!GetParameter(p).Fixed()) buffer.draws[p].resize(size_t(buffer.capacity) * GetNColdChains());
+    const double megabytes = 8e-6 * buffer.capacity * GetNColdChains() * GetNFreeParameters();
+    BCLog::OutSummary(Form(" --> %s diagnostics: %u of %u retained draws per cold chain (stride %u), %.1f MB buffer.",
+        production ? "Production" : "Settling", buffer.kept, retained, buffer.stride, megabytes));
     return buffer;
 }
 
 void BCEngineMCMC::RecordDiagnosticDraws(DiagnosticDraws& buffer, unsigned retained) const
 {
     if (retained < buffer.offset || (retained - buffer.offset + 1) % buffer.stride) return;
-    const size_t index = (retained - buffer.offset + 1) / buffer.stride - 1;
+    const size_t index = ((retained - buffer.offset + 1) / buffer.stride - 1) % buffer.capacity;
     const unsigned cold = GetNColdChains();
     for (unsigned p = 0; p < buffer.draws.size(); ++p) {
         if (buffer.draws[p].empty()) continue;
         for (unsigned c = 0; c < cold; ++c)
-            buffer.draws[p][c*size_t(buffer.kept) + index] = fMCMCStates[c].parameters[p];
+            buffer.draws[p][c*size_t(buffer.capacity) + index] = fMCMCStates[c].parameters[p];
+    }
+    if (buffer.spool && (index + 1 == buffer.capacity || retained + 1 == buffer.kept)) {
+        // Each block contains one contiguous run of chains per free parameter.
+        // The last block can be short. Do not write stale entries from the preceding block.
+        for (const auto& column : buffer.draws) {
+            if (column.empty()) continue;
+            for (unsigned c = 0; c < cold; ++c)
+                if (std::fwrite(column.data() + size_t(c)*buffer.capacity, sizeof(double), index+1,
+                                buffer.spool.get()) != index+1)
+                    throw std::runtime_error("Cannot buffer production draws in temporary storage");
+        }
     }
 }
 
-void BCEngineMCMC::AssessDiagnosticDraws(const DiagnosticDraws& buffer, bool production)
+void BCEngineMCMC::DiagnosticDraws::ReadSpoolColumn(std::vector<double>& column, unsigned chains,
+                                                    unsigned free_parameters, unsigned index) const
 {
-    const auto& draws = buffer.draws;
+    // The file is ordered by block, free parameter, cold chain, then draw.
+    // Skip all preceding blocks and the preceding parameters of this block.
+    for (size_t start = 0; start < kept; start += capacity) {
+        const size_t count = std::min<size_t>(capacity, kept - start);
+        const size_t offset = (start * free_parameters + count * index) * chains;
+        if (std::fseek(spool.get(), long(offset * sizeof(double)), SEEK_SET) != 0)
+            throw std::runtime_error("Cannot seek to temporary production draws");
+        for (unsigned c = 0; c < chains; ++c)
+            if (std::fread(column.data() + size_t(c)*kept + start, sizeof(double), count, spool.get()) != count)
+                throw std::runtime_error("Cannot read temporary production draws");
+    }
+}
+
+void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool production)
+{
     const char* phase = production ? "production" : "settling";
     const unsigned chains = GetNColdChains();
+    const size_t total = size_t(buffer.kept) * chains;
+    Values column;
+    if (buffer.first_entry >= 0) {
+        if (!fMCMCTree || !fMCMCTree->GetCurrentFile() ||
+            fMCMCTree->GetEntries() - buffer.first_entry != Long64_t(total) ||
+            fMCMCTree->FlushBaskets() < 0 || fMCMCTree->AutoSave("SaveSelf") <= 0 ||
+            fMCMCTree->GetCurrentFile()->TestBit(TFile::kWriteError))
+            throw std::runtime_error("Incomplete ROOT chain for production convergence checks");
+        // InChainFillTree writes the cold slots in order at each retained sweep.
+        readColumn(*fMCMCTree, buffer.first_entry, "Chain", fMCMCTree_Chain,
+                   [chains](Long64_t row, unsigned c) { return c == row % chains; });
+        readColumn(*fMCMCTree, buffer.first_entry, "Phase", fMCMCPhase,
+                   [](Long64_t, Phase value) { return value == kMainRun; });
+        column.resize(total);
+    } else if (buffer.spool) {
+        if (std::fflush(buffer.spool.get()) != 0)
+            throw std::runtime_error("Cannot flush temporary production draws");
+        buffer.draws.clear();
+        column.resize(total);
+    }
     std::ostringstream rows;
     rows.imbue(std::locale::classic());
     rows << std::setprecision(17);
     unsigned failed = 0, checked = 0;
-    for (unsigned p = 0; p < draws.size(); ++p) {
-        if (draws[p].empty()) continue;
+    for (unsigned p = 0; p < GetNParameters(); ++p) {
+        if (GetParameter(p).Fixed()) continue;
         const std::string& name = GetParameter(p).GetName();
-        const auto d = DiagnoseChains(draws[p], chains, fWarmup.ess_per_chain);
+        if (buffer.first_entry >= 0) {
+            readColumn(*fMCMCTree, buffer.first_entry, GetParameter(p).GetSafeName(),
+                       fMCMCTree_State.parameters.at(p), [&](Long64_t row, double value) {
+                column[(row % chains) * buffer.kept + row / chains] = value;
+                return true;
+            });
+        } else if (buffer.spool) {
+            buffer.ReadSpoolColumn(column, chains, GetNFreeParameters(), checked);
+        }
+        const auto d = DiagnoseChains(column.empty() ? buffer.draws[p] : column, chains, fWarmup.ess_per_chain);
         ++checked;
         if (!d.Passed()) {
             ++failed;

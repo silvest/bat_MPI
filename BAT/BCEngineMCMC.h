@@ -36,8 +36,10 @@
 #include <TVectorD.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <limits>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -658,10 +660,10 @@ public:
      * Requires staged warmup or a fixed proposal load and >= 2 cold chains.
      * A failed settling check stops before production after saving any requested
      * proposal. Production draws remain available even if their check fails.
-     * Each phase diagnoses at most max_draws_per_chain draws per cold chain
-     * (0: 100 * ess_per_chain): longer phases keep every stride-th retained draw,
-     * aligned to the end. Thinning cannot raise a stationary chain's true ESS,
-     * so a pass on the thinned draws implies the ESS threshold for all of them.
+     * max_draws_per_chain (0: 100 * ess_per_chain) caps the settling sample.
+     * Longer windows keep every stride-th retained draw, aligned to the end.
+     * Production uses all retained draws, one parameter at a time from the
+     * output tree. Without chain output, larger runs use temporary storage.
      * An explicit cap must be at least 16 and at least 2 * ess_per_chain. */
     void SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per_chain = 100,
                               const std::string& output = "", unsigned max_draws_per_chain = 0);
@@ -2588,17 +2590,21 @@ protected:
     void RecordPreRunEfficiencies(bool settling, bool joint);
     void RunFixedProposalWarmup(unsigned sweeps);
     void UpdatePreRunStatusOutput() const;
-    // Per parameter (empty if fixed), chain-major. Of the retained draws, the
-    // first offset are skipped and then every stride-th is kept, ending at the last.
+    // Settling can subsample. Production reads the saved ROOT branches from
+    // first_entry or stores all draws in memory, spilling full blocks to disk.
     struct DiagnosticDraws {
         std::vector<std::vector<double>> draws;
-        unsigned stride = 1, kept = 0, offset = 0;
-        bool empty() const { return draws.empty(); }
+        unsigned stride = 1, kept = 0, offset = 0, capacity = 0;
+        Long64_t first_entry = -1;
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> spool{nullptr, &std::fclose};
+        bool empty() const { return !kept; }
+        void ReadSpoolColumn(std::vector<double>& column, unsigned chains,
+                             unsigned free_parameters, unsigned index) const;
     };
-    DiagnosticDraws PrepareDiagnosticDraws(unsigned sweeps) const;
+    DiagnosticDraws PrepareDiagnosticDraws(unsigned sweeps, bool production = false) const;
     /** retained: 0-based index of the retained (post-lag) draw within the phase. */
     void RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned retained) const;
-    void AssessDiagnosticDraws(const DiagnosticDraws& draws, bool production);
+    void AssessDiagnosticDraws(DiagnosticDraws& draws, bool production);
     void CheckSettlingResult() const;
     static void WriteStatusFile(const std::string& filename, const std::string& contents);
 

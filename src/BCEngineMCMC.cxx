@@ -3150,6 +3150,9 @@ bool BCEngineMCMC::Metropolis()
         fMCMCNIterationsRun > unsigned(std::numeric_limits<int>::max()) || fMCMCPhase == kMainRun))
         throw std::invalid_argument("Rank checks require a fresh production run with at least eight retained draws per chain");
 
+    // A failed attempt to initialize the requested output must not silently
+    // switch the production check to a different source.
+    const bool check_tree = fWarmup.convergence_window && fMCMCFlagWriteChainToFile;
     // check if prerun should be performed
     if (fMCMCPhase == BCEngineMCMC::kUnsetPhase) {
         const unsigned ranks = static_cast<unsigned>(std::max(1, procnum));
@@ -3169,9 +3172,11 @@ bool BCEngineMCMC::Metropolis()
             fMCMCStates[c].iteration = 0;
     }
     CheckSettlingResult();
-    auto production_draws = PrepareDiagnosticDraws(fMCMCNIterationsRun);
     if (!fMCMCOutputFile && fMCMCFlagWriteChainToFile) // HEPfit Note: Modification required to access Root tree from HEPfit consistently.
         InitializeMarkovChainTree(false, false);
+    if (check_tree && (!fMCMCFlagWriteChainToFile || !fMCMCTree))
+        throw std::runtime_error("Cannot check production convergence without the requested ROOT chain");
+    auto production_draws = PrepareDiagnosticDraws(fMCMCNIterationsRun, true);
 
     // check that correct objects of correct size have been created
     // these checks will fail if the user has changed the number of chains or parameters
@@ -3262,7 +3267,7 @@ bool BCEngineMCMC::Metropolis()
         if (fMCMCCurrentIteration % fMCMCNLag != 0) // apply lag
             continue;
 
-        if (!production_draws.empty())
+        if (!production_draws.draws.empty())
             RecordDiagnosticDraws(production_draws, fMCMCCurrentIteration / GetNLag() - 1);
         MCMCUserIterationInterface();   // user action (overloadable)
 

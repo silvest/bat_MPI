@@ -1,10 +1,14 @@
 // Numerical references and isolation of the two cold-chain checks.
 #include <BAT/BCModel.h>
 #include <BAT/BCLog.h>
+#include <TFile.h>
+#include <TTree.h>
 #include <mpi.h>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <stdexcept>
 #include <vector>
 
@@ -43,12 +47,13 @@ static void numerical()
           std::abs(d.ess_tail-74.974818631)<1e-6, "folded R-hat or tail ESS failed");
     check(!BCEngineMCMC::DiagnoseChains(x, 1).Passed() &&
           !BCEngineMCMC::DiagnoseChains({1.,2.,3.,4.}, 2).Passed(), "insufficient data passed");
-    // Thinning keeps every other draw: the ESS of the subsample cannot exceed the full one.
-    std::vector<double> thinned;
-    for (unsigned c = 0; c < 4; ++c)
-        for (unsigned j = 0; j < 501; j += 2) thinned.push_back(x[c*501 + j]);
-    const auto full = BCEngineMCMC::DiagnoseChains(x, 4), t = BCEngineMCMC::DiagnoseChains(thinned, 4);
-    check(t.ess_bulk < full.ess_bulk && t.ess_tail < full.ess_tail, "thinning raised the ESS");
+    // A stride of two can hide disagreement on every skipped draw.
+    std::vector<double> full;
+    for (size_t i = 0; i < x.size(); ++i) {
+        full.push_back(x[i] + (i < 501 ? 60. : 0.));
+        full.push_back(x[i]);
+    }
+    check(!BCEngineMCMC::DiagnoseChains(full, 4).Passed(), "missed disagreement between draws");
     std::fill(x.begin(), x.begin()+501, 2.);
     check(BCEngineMCMC::DiagnoseChains(x, 4).reason=="stuck_chain", "one stuck chain passed");
     x[250] = std::numeric_limits<double>::quiet_NaN();
@@ -78,7 +83,7 @@ public:
     double LogLikelihood(const std::vector<double>& p) override { return -.5*p[0]*p[0]; }
     unsigned callbacks = 0;
     void MCMCUserIterationInterface() override { ++callbacks; }
-    // 6001 retained draws under a cap of 1000: stride 7, 857 kept, the first 2 skipped.
+    // A settling window of 6001 retained draws under a cap of 1000.
     bool ThinningLayout()
     {
         const auto b = PrepareDiagnosticDraws(12003);
@@ -87,10 +92,88 @@ public:
     }
 };
 
+// Two free parameters separated by a fixed one exercise the temporary block
+// layout and the selection of branches from a tree that also includes pre-run rows.
+class OutputModel : public Model {
+public:
+    OutputModel() : Model(12003, true)
+    {
+        AddParameter("y", -5., 5.);
+        SetPriorConstantAll();
+        SetConvergenceChecks(16000, 100, "check_rank.csv", 1000);
+    }
+    double LogLikelihood(const std::vector<double>& p) override
+    { return -.5*(p[0]*p[0] + p[2]*p[2]); }
+    bool interrupt = false;
+    void MCMCUserIterationInterface() override
+    {
+        ++callbacks;
+        if (interrupt && callbacks == 6001)
+            WriteMarkovChainRun(false); // simulate loss of the last retained sweep
+    }
+};
+
 static std::string read(const char* file)
 {
     std::ifstream in(file);
     return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+static void checkOutput()
+{
+    OutputModel saved;
+    saved.WriteMarkovChain("check_rank.root", "RECREATE", true, true);
+    saved.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    saved.CloseOutputFile();
+    const auto csv = read("check_rank.csv");
+    check(saved.GetPreRunStatus().posterior_convergence_passed, "healthy ROOT-based check failed");
+    TFile file("check_rank.root", "READ");
+    TTree* tree = nullptr;
+    file.GetObject("rank_check_mcmc", tree);
+    check(tree && tree->GetEntries() > 4*6001, "expected pre-run and production draws");
+    unsigned chain = 0;
+    int phase = 0;
+    double x = 0., y = 0.;
+    tree->SetBranchAddress("Chain", &chain);
+    tree->SetBranchAddress("Phase", &phase);
+    tree->SetBranchAddress("x", &x);
+    tree->SetBranchAddress("y", &y);
+    std::vector<double> xs(4*6001), ys(4*6001);
+    unsigned counts[4] = {};
+    for (Long64_t i = 0; i < tree->GetEntries(); ++i) {
+        check(tree->GetEntry(i) > 0, "cannot read saved sample");
+        if (phase != BCEngineMCMC::kMainRun) continue;
+        check(chain < 4 && counts[chain] < 6001, "unexpected hot chain or extra draw");
+        const unsigned j = chain*6001 + counts[chain]++;
+        xs[j] = x;
+        ys[j] = y;
+    }
+    for (unsigned n : counts) check(n == 6001, "incomplete cold chain");
+    file.Close();
+    for (const char* name : {"x", "y"}) {
+        const auto d = BCEngineMCMC::DiagnoseChains(name[0] == 'x' ? xs : ys, 4);
+        std::ostringstream row;
+        row << std::setprecision(17) << "production,\"" << name << "\",4,6001,2,1,"
+            << d.rhat << ',' << d.ess_bulk << ',' << d.ess_tail << ',';
+        check(csv.find(row.str()) != std::string::npos, "production differs from saved chain");
+    }
+
+    OutputModel unsaved;
+    unsaved.MarginalizeAll(BCIntegrate::kMargMetropolis);
+    check(read("check_rank.csv") == csv, "temporary storage changed production diagnostics");
+
+    OutputModel incomplete;
+    incomplete.WriteMarkovChain("check_incomplete.root", "RECREATE", true, false);
+    incomplete.interrupt = true;
+    bool stopped = false;
+    try { incomplete.MarginalizeAll(BCIntegrate::kMargMetropolis); }
+    catch (const std::runtime_error& e) {
+        stopped = std::string(e.what()).find("Incomplete ROOT chain") != std::string::npos;
+    }
+    incomplete.CloseOutputFile();
+    check(stopped && !incomplete.GetPreRunStatus().posterior_convergence_assessed &&
+          read("check_rank.csv").find("production,") == std::string::npos,
+          "incomplete output received a posterior verdict");
 }
 
 static void lifecycle()
@@ -106,7 +189,7 @@ static void lifecycle()
           report.find("production,\"x\",4,6001,2,1,")!=std::string::npos &&
           report.find("fixed")==std::string::npos, "wrong window, lag, temperature or parameters");
 
-    // A capped buffer diagnoses a thinned subsample, aligned to the end of each phase.
+    // Only the discarded settling check may use a subsample.
     Model capped(12003, true);
     bool rejected = false;
     try { capped.SetConvergenceChecks(16000, 100, "check_rank.csv", 199); }
@@ -120,8 +203,9 @@ static void lifecycle()
     check(thinned.settling_check_passed && thinned.posterior_convergence_passed &&
           capped.callbacks == 6001 && capped.GetStatistics().n_samples == 4*6001 &&
           capped_report.find("settling,\"x\",4,1000,2,8,")!=std::string::npos &&
-          capped_report.find("production,\"x\",4,857,2,7,")!=std::string::npos,
-          "capped buffer did not thin, or thinned the production sample");
+          capped_report.find("production,\"x\",4,6001,2,1,")!=std::string::npos &&
+          capped_report.substr(capped_report.find("production,")) == report.substr(report.find("production,")),
+          "settling cap changed production results");
 
     Model bad(16);
     bad.MarginalizeAll(BCIntegrate::kMargMetropolis);
@@ -158,6 +242,7 @@ int main(int argc, char** argv)
         BCLog::SetLogLevelScreen(BCLog::nothing);
         numerical();
         lifecycle();
+        checkOutput();
         std::cout << "Rank, folded rank, bulk/tail ESS and independent cold-chain phases passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';
