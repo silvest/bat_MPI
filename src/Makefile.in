@@ -144,13 +144,16 @@ am__DEPENDENCIES_1 =
 libBAT_la_DEPENDENCIES = $(am__DEPENDENCIES_1) $(am__DEPENDENCIES_2)
 am__objects_1 = BCHistogramBase.lo BCLog.lo BCMath.lo BCVariable.lo \
 	BCDataPoint.lo BCDataSet.lo BCH1D.lo BCH2D.lo BCParameter.lo \
-	BCAux.lo BCPrior.lo BCVariableSet.lo BCConstantPrior.lo BCDisjointFlatPrior.lo \
-	BCGaussianPrior.lo BCCombinedPrior.lo BCSplitGaussianPrior.lo \
-	BCCauchyPrior.lo BCObservable.lo BCTF1Prior.lo \
-	BCTF1LogPrior.lo BCTH1Prior.lo BCPositiveDefinitePrior.lo \
-	BCParameterSet.lo BCEngineMCMC.lo BCIntegrate.lo BCModel.lo \
-	BCEmptyModel.lo BCPriorModel.lo BCModelManager.lo
-am_libBAT_la_OBJECTS = $(am__objects_1)
+	BCAux.lo BCPrior.lo BCVariableSet.lo BCConstantPrior.lo \
+	BCDisjointFlatPrior.lo BCGaussianPrior.lo BCCombinedPrior.lo \
+	BCSplitGaussianPrior.lo BCCauchyPrior.lo BCObservable.lo \
+	BCTF1Prior.lo BCTF1LogPrior.lo BCTH1Prior.lo \
+	BCPositiveDefinitePrior.lo BCParameterSet.lo BCEngineMCMC.lo \
+	BCIntegrate.lo BCModel.lo BCEmptyModel.lo BCPriorModel.lo \
+	BCModelManager.lo
+am_libBAT_la_OBJECTS = PTDiagnostics.lo Warmup.lo Convergence.lo \
+	PTTemperatureAdaptation.lo PTReseeding.lo IntervalJumps.lo \
+	PTGapFill.lo ProposalTransforms.lo $(am__objects_1)
 nodist_libBAT_la_OBJECTS = libBAT_rdict.lo
 libBAT_la_OBJECTS = $(am_libBAT_la_OBJECTS) \
 	$(nodist_libBAT_la_OBJECTS)
@@ -178,21 +181,26 @@ depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/BCAux.Plo \
 	./$(DEPDIR)/BCCauchyPrior.Plo ./$(DEPDIR)/BCCombinedPrior.Plo \
-	./$(DEPDIR)/BCConstantPrior.Plo ./$(DEPDIR)/BCDisjointFlatPrior.Plo ./$(DEPDIR)/BCDataPoint.Plo \
-	./$(DEPDIR)/BCDataSet.Plo ./$(DEPDIR)/BCEmptyModel.Plo \
-	./$(DEPDIR)/BCEngineMCMC.Plo ./$(DEPDIR)/BCGaussianPrior.Plo \
-	./$(DEPDIR)/BCH1D.Plo ./$(DEPDIR)/BCH2D.Plo \
-	./$(DEPDIR)/BCHistogramBase.Plo ./$(DEPDIR)/BCIntegrate.Plo \
-	./$(DEPDIR)/BCLog.Plo ./$(DEPDIR)/BCMath.Plo \
-	./$(DEPDIR)/BCModel.Plo ./$(DEPDIR)/BCModelManager.Plo \
-	./$(DEPDIR)/BCObservable.Plo ./$(DEPDIR)/BCParameter.Plo \
-	./$(DEPDIR)/BCParameterSet.Plo \
+	./$(DEPDIR)/BCConstantPrior.Plo ./$(DEPDIR)/BCDataPoint.Plo \
+	./$(DEPDIR)/BCDataSet.Plo ./$(DEPDIR)/BCDisjointFlatPrior.Plo \
+	./$(DEPDIR)/BCEmptyModel.Plo ./$(DEPDIR)/BCEngineMCMC.Plo \
+	./$(DEPDIR)/BCGaussianPrior.Plo ./$(DEPDIR)/BCH1D.Plo \
+	./$(DEPDIR)/BCH2D.Plo ./$(DEPDIR)/BCHistogramBase.Plo \
+	./$(DEPDIR)/BCIntegrate.Plo ./$(DEPDIR)/BCLog.Plo \
+	./$(DEPDIR)/BCMath.Plo ./$(DEPDIR)/BCModel.Plo \
+	./$(DEPDIR)/BCModelManager.Plo ./$(DEPDIR)/BCObservable.Plo \
+	./$(DEPDIR)/BCParameter.Plo ./$(DEPDIR)/BCParameterSet.Plo \
 	./$(DEPDIR)/BCPositiveDefinitePrior.Plo \
 	./$(DEPDIR)/BCPrior.Plo ./$(DEPDIR)/BCPriorModel.Plo \
 	./$(DEPDIR)/BCSplitGaussianPrior.Plo \
 	./$(DEPDIR)/BCTF1LogPrior.Plo ./$(DEPDIR)/BCTF1Prior.Plo \
 	./$(DEPDIR)/BCTH1Prior.Plo ./$(DEPDIR)/BCVariable.Plo \
-	./$(DEPDIR)/BCVariableSet.Plo ./$(DEPDIR)/libBAT_rdict.Plo
+	./$(DEPDIR)/BCVariableSet.Plo ./$(DEPDIR)/Convergence.Plo \
+	./$(DEPDIR)/IntervalJumps.Plo ./$(DEPDIR)/PTDiagnostics.Plo \
+	./$(DEPDIR)/PTGapFill.Plo ./$(DEPDIR)/PTReseeding.Plo \
+	./$(DEPDIR)/PTTemperatureAdaptation.Plo \
+	./$(DEPDIR)/ProposalTransforms.Plo ./$(DEPDIR)/Warmup.Plo \
+	./$(DEPDIR)/libBAT_rdict.Plo
 am__mv = mv -f
 CXXCOMPILE = $(CXX) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) \
 	$(AM_CPPFLAGS) $(CPPFLAGS) $(AM_CXXFLAGS) $(CXXFLAGS)
@@ -405,7 +413,8 @@ libBAT_la_LIBADD = $(ROOTLIBS) $(am__append_1)
 AM_LDFLAGS = -O
 AM_SOFLAGS = -shared
 @IS_DARWIN_TRUE@CREATE_SO_LINK = cd $(DESTDIR)$(libdir); rm -f libBAT.so; ln -s libBAT.dylib libBAT.so
-EXTRA_DIST = LinkDef.h TargetConvergence.h $(incs:%.h=$(top_srcdir)/BAT/%.h)
+EXTRA_DIST = LinkDef.h TargetConvergence.h PTTemperatureSchedule.h \
+	$(incs:%.h=$(top_srcdir)/BAT/%.h)
 library_includedir = $(includedir)/BAT
 
 # cling >6.08 requires headers in order of least dependency. The 1st
@@ -455,6 +464,7 @@ incs = \
 # copy headers and change `#include "BC*.h"` -> `#include <BC*.h>` for root integration
 nodist_library_include_HEADERS = $(incs:%.h=.includes/$(PACKAGE)/%.h)
 libBAT_la_SOURCES = \
+	PTDiagnostics.cxx Warmup.cxx Convergence.cxx PTTemperatureAdaptation.cxx PTReseeding.cxx IntervalJumps.cxx PTGapFill.cxx ProposalTransforms.cxx \
 	$(incs:.h=.cxx)
 
 nodist_libBAT_la_SOURCES = \
@@ -549,9 +559,9 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCCauchyPrior.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCCombinedPrior.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCConstantPrior.Plo@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCDisjointFlatPrior.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCDataPoint.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCDataSet.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCDisjointFlatPrior.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCEmptyModel.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCEngineMCMC.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCGaussianPrior.Plo@am__quote@ # am--include-marker
@@ -575,6 +585,14 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCTH1Prior.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCVariable.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/BCVariableSet.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/Convergence.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/IntervalJumps.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/PTDiagnostics.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/PTGapFill.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/PTReseeding.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/PTTemperatureAdaptation.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/ProposalTransforms.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/Warmup.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/libBAT_rdict.Plo@am__quote@ # am--include-marker
 
 $(am__depfiles_remade):
@@ -788,9 +806,9 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/BCCauchyPrior.Plo
 	-rm -f ./$(DEPDIR)/BCCombinedPrior.Plo
 	-rm -f ./$(DEPDIR)/BCConstantPrior.Plo
-	-rm -f ./$(DEPDIR)/BCDisjointFlatPrior.Plo
 	-rm -f ./$(DEPDIR)/BCDataPoint.Plo
 	-rm -f ./$(DEPDIR)/BCDataSet.Plo
+	-rm -f ./$(DEPDIR)/BCDisjointFlatPrior.Plo
 	-rm -f ./$(DEPDIR)/BCEmptyModel.Plo
 	-rm -f ./$(DEPDIR)/BCEngineMCMC.Plo
 	-rm -f ./$(DEPDIR)/BCGaussianPrior.Plo
@@ -814,6 +832,14 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/BCTH1Prior.Plo
 	-rm -f ./$(DEPDIR)/BCVariable.Plo
 	-rm -f ./$(DEPDIR)/BCVariableSet.Plo
+	-rm -f ./$(DEPDIR)/Convergence.Plo
+	-rm -f ./$(DEPDIR)/IntervalJumps.Plo
+	-rm -f ./$(DEPDIR)/PTDiagnostics.Plo
+	-rm -f ./$(DEPDIR)/PTGapFill.Plo
+	-rm -f ./$(DEPDIR)/PTReseeding.Plo
+	-rm -f ./$(DEPDIR)/PTTemperatureAdaptation.Plo
+	-rm -f ./$(DEPDIR)/ProposalTransforms.Plo
+	-rm -f ./$(DEPDIR)/Warmup.Plo
 	-rm -f ./$(DEPDIR)/libBAT_rdict.Plo
 	-rm -f Makefile
 distclean-am: clean-am distclean-compile distclean-generic \
@@ -867,9 +893,9 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/BCCauchyPrior.Plo
 	-rm -f ./$(DEPDIR)/BCCombinedPrior.Plo
 	-rm -f ./$(DEPDIR)/BCConstantPrior.Plo
-	-rm -f ./$(DEPDIR)/BCDisjointFlatPrior.Plo
 	-rm -f ./$(DEPDIR)/BCDataPoint.Plo
 	-rm -f ./$(DEPDIR)/BCDataSet.Plo
+	-rm -f ./$(DEPDIR)/BCDisjointFlatPrior.Plo
 	-rm -f ./$(DEPDIR)/BCEmptyModel.Plo
 	-rm -f ./$(DEPDIR)/BCEngineMCMC.Plo
 	-rm -f ./$(DEPDIR)/BCGaussianPrior.Plo
@@ -893,6 +919,14 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/BCTH1Prior.Plo
 	-rm -f ./$(DEPDIR)/BCVariable.Plo
 	-rm -f ./$(DEPDIR)/BCVariableSet.Plo
+	-rm -f ./$(DEPDIR)/Convergence.Plo
+	-rm -f ./$(DEPDIR)/IntervalJumps.Plo
+	-rm -f ./$(DEPDIR)/PTDiagnostics.Plo
+	-rm -f ./$(DEPDIR)/PTGapFill.Plo
+	-rm -f ./$(DEPDIR)/PTReseeding.Plo
+	-rm -f ./$(DEPDIR)/PTTemperatureAdaptation.Plo
+	-rm -f ./$(DEPDIR)/ProposalTransforms.Plo
+	-rm -f ./$(DEPDIR)/Warmup.Plo
 	-rm -f ./$(DEPDIR)/libBAT_rdict.Plo
 	-rm -f Makefile
 maintainer-clean-am: distclean-am maintainer-clean-generic
