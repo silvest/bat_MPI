@@ -122,7 +122,8 @@ def analyze_streams(prefixes, output, no_plots=False, trace_points=2000):
                 for key in ('adaptation_complete', 'settling_complete', 'proposal_loaded',
                             'legacy_rvalue_checked', 'legacy_rvalue_passed', 'posterior_convergence_assessed',
                             'temperature_adaptation', 'temperatures_frozen', 'replica_reseeding',
-                            'chain_reseeding'):
+                            'chain_reseeding', 'settling_check_assessed', 'settling_check_passed',
+                            'posterior_convergence_passed'):
                     if key in status:
                         if status[key] not in ('0', '1'): raise ValueError(f'Invalid warmup status flag: {key}')
                         status[key] = status[key] == '1'

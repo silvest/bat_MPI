@@ -232,6 +232,7 @@ BCEngineMCMC::BCEngineMCMC(const BCEngineMCMC& other)
     fRValueHistoryBase = other.fRValueHistoryBase;
     fWarmup = other.fWarmup;
     fWarmup.output.clear();
+    fWarmup.convergence_output.clear();
     // set again in case user overloads the setter to create custom structures
     SetNChains(other.fMCMCNChains);
 
@@ -279,6 +280,7 @@ BCEngineMCMC& BCEngineMCMC::operator=(const BCEngineMCMC& other)
         fRValueHistoryBase = other.fRValueHistoryBase;
         fWarmup = other.fWarmup;
         fWarmup.output.clear();
+        fWarmup.convergence_output.clear();
         fName = other.fName;
         fSafeName = other.fSafeName;
         fParameters = other.fParameters;
@@ -2598,6 +2600,17 @@ bool BCEngineMCMC::MetropolisPreRun()
     const bool smooth = fWarmup.scale_adaptation == kScaleSmooth;
     const bool loading = !fProposalCache.input.empty();
     const bool fixed_load = loading && !fProposalCache.resume_adaptation;
+    if (fWarmup.convergence_window) {
+        const unsigned settling = fixed_load ? fProposalCache.warmup : fWarmup.settling_sweeps;
+        if ((!staged && !fixed_load) || fWarmup.convergence_window > settling ||
+            fWarmup.convergence_window / GetNLag() < 8 || GetNColdChains() < 2)
+            throw std::invalid_argument("Rank checks require two or more cold chains and a window of at least eight retained draws within staged or loaded-proposal settling");
+        if (!fWarmup.convergence_output.empty()) {
+            if (fWarmup.convergence_output == fWarmup.output || fWarmup.convergence_output == fProposalCache.output ||
+                fWarmup.convergence_output == fProposalCache.input)
+                throw std::invalid_argument("Use distinct convergence, proposal and warmup status files");
+        }
+    }
     if (fChainReseed.enabled && !fixed_load && (!staged || !fWarmup.settling_sweeps))
         throw std::invalid_argument("Chain reseeding requires the staged prerun policy with positive settling: "
                                     "copied chains would make legacy R-hat stopping optimistic");
@@ -2614,14 +2627,19 @@ bool BCEngineMCMC::MetropolisPreRun()
         if (!loading && fMCMCProposeMultivariate && fMCMCNIterationsPreRunFactorized >= fMCMCNIterationsPreRunMax)
             throw std::invalid_argument("Multivariate warmup needs adaptation sweeps after the factorized phase");
     }
-    if (loading) {
+    if (loading)
         InitializeFromProposalFunction();
+    // A rejected restart must leave the previous run's diagnostics intact.
+    if (fWarmup.convergence_window && !fWarmup.convergence_output.empty())
+        WriteStatusFile(fWarmup.convergence_output, "");
+    if (loading) {
         if (fixed_load) {
             fWarmup.status.adaptation_complete = true;
             fWarmup.status.stop_reason = "loaded_proposal";
             RunFixedProposalWarmup(fProposalCache.warmup);
             fMCMCCurrentIteration = -1;
             if (!fProposalCache.output.empty()) SaveProposalFunction(fProposalCache.output);
+            CheckSettlingResult();
             return true;
         }
         BCLog::OutSummary("Resuming pre-run adaptation from the loaded proposal.");
@@ -2883,7 +2901,7 @@ bool BCEngineMCMC::MetropolisPreRun()
             BCLog::OutDetail(Form("Current pre-run R: %u sweeps per cold chain, %u cold chains",
                 fMCMCStatistics[0].n_samples, GetNColdChains()));
             if (fMCMCNIterationsConvergenceGlobal <= 0)
-                BCLog::OutDetail(Form("     * Convergence status: Set of %i Markov chains did not converge after %i iterations.", GetNColdChains(), fMCMCCurrentIteration));
+                BCLog::OutDetail(Form("     * Adaptive pre-run R criterion not met for %i cold chains after %i iterations.", GetNColdChains(), fMCMCCurrentIteration));
             BCLog::OutDetail(Form("       - %-*s :  R-Value", fParameters.MaxNameLength(), "Parameter"));
             for (unsigned p = 0; p < GetNParameters(); ++p) {
                 if (GetParameter(p).Fixed()) continue;
@@ -2956,22 +2974,16 @@ bool BCEngineMCMC::MetropolisPreRun()
     // Staged warmup completion is not a posterior convergence claim.
     if (staged) {
         BCLog::OutSummary(" --> Adaptation budget exhausted; freezing proposal scales and covariances. Posterior convergence has not been assessed.");
-    } else if (fMCMCNIterationsConvergenceGlobal > 0) {
-        if (allEfficient)
-            BCLog::OutSummary(Form(" --> Set of %i Markov chains converged within %i iterations, and all scales are adjusted.", GetNColdChains(), fMCMCNIterationsConvergenceGlobal));
-        else if (!inefficientScalesAdjustable)
-            BCLog::OutSummary(Form(" --> Set of %i Markov chains converged within %i iterations, but could not adjust all scales (scale limits reached).", GetNColdChains(), fMCMCNIterationsConvergenceGlobal));
-        else
-            BCLog::OutSummary(Form(" --> Set of %i Markov chains converged within %i iterations, but could not adjust all scales (maximum number of iterations reached).", GetNColdChains(), fMCMCNIterationsConvergenceGlobal));
+    } else {
+        const char* legacy = !fWarmup.status.legacy_rvalue_checked ? "not checked" :
+            (fWarmup.status.legacy_rvalue_passed ? "passed" : "failed");
+        BCLog::OutSummary(Form(" --> Adaptive pre-run R criterion: %s after %i iterations for %u cold chains. Proposal scales: %s.",
+            legacy, fMCMCCurrentIteration, GetNColdChains(), allEfficient ? "adjusted" :
+            (inefficientScalesAdjustable ? "iteration limit reached" : "scale limits reached")));
+        BCLog::OutSummary(" --> Posterior convergence has not been assessed.");
         if (fMCMCProposeMultivariate)
             BCLog::OutSummary(Form(" --> %i updates to multivariate proposal function's covariances were made.", fMultivariateCovarianceUpdates));
-    } else if (allEfficient)
-        BCLog::OutSummary(Form(" --> Set of %i Markov chains did not converge within %i iterations, but all scales are adjusted.", GetNColdChains(), fMCMCNIterationsPreRunMax));
-    else if (!inefficientScalesAdjustable)
-        BCLog::OutSummary(Form(" --> Set of %i Markov chains did not converge within %i iterations, and could not adjust all scales (scale limits reached).", GetNColdChains(), fMCMCNIterationsPreRunMax));
-    else
-        BCLog::OutSummary(Form(" --> Set of %i Markov chains did not converge within %i iterations, and could not adjust all scales.", GetNColdChains(), fMCMCNIterationsPreRunMax));
-
+    }
 
     // combine statistics:
     fMCMCStatistics_AllChains.Reset();
@@ -3022,6 +3034,7 @@ bool BCEngineMCMC::MetropolisPreRun()
         fMCMCCurrentIteration < int(fMCMCNIterationsPreRunFactorized))
         throw std::logic_error("Cannot save multivariate proposal before completing factorized warm-up");
     if (!fProposalCache.output.empty()) SaveProposalFunction(fProposalCache.output);
+    CheckSettlingResult();
 
     // reset current iteration
     fMCMCCurrentIteration = -1;
@@ -3133,6 +3146,10 @@ bool BCEngineMCMC::Metropolis()
         return false;
     }
 
+    if (fWarmup.convergence_window && (fMCMCNIterationsRun / GetNLag() < 8 ||
+        fMCMCNIterationsRun > unsigned(std::numeric_limits<int>::max()) || fMCMCPhase == kMainRun))
+        throw std::invalid_argument("Rank checks require a fresh production run with at least eight retained draws per chain");
+
     // check if prerun should be performed
     if (fMCMCPhase == BCEngineMCMC::kUnsetPhase) {
         const unsigned ranks = static_cast<unsigned>(std::max(1, procnum));
@@ -3151,6 +3168,8 @@ bool BCEngineMCMC::Metropolis()
         for (unsigned c = 0; c < fMCMCStates.size(); ++c)
             fMCMCStates[c].iteration = 0;
     }
+    CheckSettlingResult();
+    auto production_draws = PrepareDiagnosticDraws(fMCMCNIterationsRun);
     if (!fMCMCOutputFile && fMCMCFlagWriteChainToFile) // HEPfit Note: Modification required to access Root tree from HEPfit consistently.
         InitializeMarkovChainTree(false, false);
 
@@ -3243,6 +3262,8 @@ bool BCEngineMCMC::Metropolis()
         if (fMCMCCurrentIteration % fMCMCNLag != 0) // apply lag
             continue;
 
+        if (!production_draws.empty())
+            RecordDiagnosticDraws(production_draws, fMCMCCurrentIteration / GetNLag() - 1);
         MCMCUserIterationInterface();   // user action (overloadable)
 
         for (unsigned c = 0; c < fMCMCNChains; ++c)
@@ -3262,6 +3283,8 @@ bool BCEngineMCMC::Metropolis()
     EndIntervalJumpPhase();
     EndGapFillPhase();
     BCLog::OutSummary(Form(" --> Markov chains ran for %i iterations.", fMCMCNIterationsRun));
+
+    if (!production_draws.empty()) AssessDiagnosticDraws(production_draws, true);
 
     // reset total stats
     fMCMCStatistics_AllChains.Reset();
@@ -3881,12 +3904,9 @@ void BCEngineMCMC::PrintMarginalizationSummary() const
     BCLog::OutSummary(" Results of the marginalization");
     BCLog::OutSummary(" ==============================");
 
-    if (fMCMCNIterationsConvergenceGlobal < 0) {
-        // give warning if MCMC did not converge
-        BCLog::OutSummary(" WARNING: the Markov Chain did not converge!");
-        BCLog::OutSummary(" Be cautious using the following results!");
-        BCLog::OutSummary("");
-    }
+    const auto& status = GetPreRunStatus();
+    if (status.posterior_convergence_assessed && !status.posterior_convergence_passed)
+        BCLog::OutSummary(" WARNING: Production convergence checks failed. Do not use these marginals for inference.");
 
     BCLog::OutSummary(" List of variables and properties of the marginalized distributions:");
     BCLog::OutSummary("");
@@ -3915,11 +3935,13 @@ void BCEngineMCMC::PrintMarginalizationSummary() const
         BCLog::OutSummary(" Status of the MCMC");
         BCLog::OutSummary(" ==================");
 
-        if (GetNIterationsConvergenceGlobal() > 0) {
-            BCLog::OutSummary(" Convergence reached:                    yes");
-            BCLog::OutSummary(Form(" Number of iterations until convergence: %d", fMCMCNIterationsConvergenceGlobal));
-        } else
-            BCLog::OutSummary(" Convergence reached:                    no");
+        BCLog::OutSummary(Form(" Adaptive pre-run R criterion: %s", !status.legacy_rvalue_checked ? "not assessed" :
+            (status.legacy_rvalue_passed ? "passed" : "failed")));
+        BCLog::OutSummary(Form(" Adaptation / discarded fixed sweeps: %u / %u", status.adaptation_sweeps, status.settling_sweeps));
+        BCLog::OutSummary(Form(" Fixed-proposal settling check: %s", !status.settling_check_assessed ? "not assessed" :
+            (status.settling_check_passed ? "passed" : "FAILED")));
+        BCLog::OutSummary(Form(" Posterior convergence (production): %s", !status.posterior_convergence_assessed ? "not assessed" :
+            (status.posterior_convergence_passed ? "passed" : "FAILED")));
 
         BCLog::OutSummary(Form(" Number of posterior chains (T=1):       %u", GetNColdChains()));
         if (GetParallelTempering())

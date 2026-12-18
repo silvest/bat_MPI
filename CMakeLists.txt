@@ -265,3 +265,11 @@ if(BAT_BUILD_PT_TESTS)
     set_tests_properties(PTGapFill_${case} PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE)
   endforeach()
 endif()
+
+if(BAT_BUILD_PT_TESTS)
+  add_executable(Convergence_MPI_TEST test/Convergence_MPI_TEST.cxx)
+  target_link_libraries(Convergence_MPI_TEST PRIVATE BAT::BAT MPI::MPI_CXX)
+  add_test(NAME Rank_convergence COMMAND ${MPIEXEC_EXECUTABLE} ${MPIEXEC_NUMPROC_FLAG} 1
+    ${MPIEXEC_PREFLAGS} $<TARGET_FILE:Convergence_MPI_TEST> ${MPIEXEC_POSTFLAGS})
+  set_tests_properties(Rank_convergence PROPERTIES TIMEOUT 90 RUN_SERIAL TRUE)
+endif()

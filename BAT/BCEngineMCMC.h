@@ -64,6 +64,9 @@ class BCDisjointFlatPrior;
  * (SetProposalTransform). */
 #define BAT_HAS_PROPOSAL_TRANSFORMS 1
 
+/** Separate fixed-kernel and production rank diagnostics. */
+#define BAT_HAS_CONVERGENCE_CHECKS 1
+
 // ---------------------------------------------------------
 
 class BCEngineMCMC
@@ -616,7 +619,8 @@ public:
         unsigned settling_efficiency_outliers = 0, settling_zero_acceptance = 0;
         bool adaptation_complete = false, settling_complete = false, proposal_loaded = false;
         bool legacy_rvalue_checked = false, legacy_rvalue_passed = false;
-        bool posterior_convergence_assessed = false;
+        bool settling_check_assessed = false, settling_check_passed = false;
+        bool posterior_convergence_assessed = false, posterior_convergence_passed = false;
         bool temperature_adaptation = false, temperatures_frozen = true;
         unsigned temperature_updates = 0, last_temperature_update = 0;
         bool replica_reseeding = false;
@@ -646,6 +650,26 @@ public:
      * an engine. Empty filename disables automatic snapshots. */
     void SetPreRunStatusOutput(const std::string& filename);
     void WritePreRunStatus(const std::string& filename) const;
+
+    /** Require rank-normalized split R-hat < 1.01 and both bulk and tail
+     * ESS >= ess_per_chain * cold chains. Check the last window_sweeps of
+     * discarded fixed-proposal settling, then independently all retained
+     * production draws. Both use GetNLag(). Zero window disables (default).
+     * Requires staged warmup or a fixed proposal load and >= 2 cold chains.
+     * A failed settling check stops before production after saving any requested
+     * proposal. Production draws remain available even if their check fails. */
+    void SetConvergenceChecks(unsigned window_sweeps, unsigned ess_per_chain = 100,
+                              const std::string& output = "");
+    struct RankDiagnostics {
+        double rhat = std::numeric_limits<double>::quiet_NaN();
+        double ess_bulk = std::numeric_limits<double>::quiet_NaN();
+        double ess_tail = std::numeric_limits<double>::quiet_NaN();
+        std::string reason;
+        bool Passed() const { return reason == "ok"; }
+    };
+    /** One parameter, contiguous equal-length chains in chain-major order. */
+    static RankDiagnostics DiagnoseChains(const std::vector<double>& values,
+                                          unsigned chains, unsigned ess_per_chain = 100);
 
     /** Schedule saving the tuned proposal at the end of pre-run (empty disables). */
     void SetProposalFunctionOutput(const std::string& filename)
@@ -688,8 +712,8 @@ public:
     unsigned GetCurrentChain() const;
 
     /**
-     * @return number of iterations needed for all chains to converge simultaneously.
-     * A value of -1 indicates that the chains did not converge during a prerun.
+     * @return the legacy adaptive pre-run stopping iteration, never a posterior
+     * diagnostic. A value of -1 indicates no legacy stopping result.
      * A value of 0 indicates that chain criteria were set by hand and convergence was not checked. */
     int GetNIterationsConvergenceGlobal() const
     { return fMCMCNIterationsConvergenceGlobal; }
@@ -2542,6 +2566,8 @@ protected:
         double scale_target = 0.25, scale_gain = 2., scale_decay = 0.6;
         bool fixed_kernel = false;
         std::string output;
+        unsigned convergence_window = 0, ess_per_chain = 100;
+        std::string convergence_output, settling_rows;
         PreRunStatus status;
     } fWarmup;
     // Joint proposals, if selected, except during a prerun's factorized phase. Once the
@@ -2557,6 +2583,12 @@ protected:
     void RecordPreRunEfficiencies(bool settling, bool joint);
     void RunFixedProposalWarmup(unsigned sweeps);
     void UpdatePreRunStatusOutput() const;
+    typedef std::vector<std::vector<double>> DiagnosticDraws;
+    DiagnosticDraws PrepareDiagnosticDraws(unsigned sweeps) const;
+    void RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned index) const;
+    void AssessDiagnosticDraws(const DiagnosticDraws& draws, bool production);
+    void CheckSettlingResult() const;
+    static void WriteStatusFile(const std::string& filename, const std::string& contents);
 
     struct ProposalCacheSettings {
         std::string input, output;
