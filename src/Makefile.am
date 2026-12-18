@@ -23,7 +23,7 @@ if IS_DARWIN
 CREATE_SO_LINK = cd $(DESTDIR)$(libdir); rm -f libBAT.so; ln -s libBAT.dylib libBAT.so
 endif
 
-EXTRA_DIST = LinkDef.h
+EXTRA_DIST = LinkDef.h TargetConvergence.h PTTemperatureSchedule.h
 
 library_includedir= $(includedir)/BAT
 
@@ -80,7 +80,7 @@ $(nodist_library_include_HEADERS): .includes/$(PACKAGE)/%.h: $(top_srcdir)/BAT/%
 	sed 's|include \"\(BC.*.h\)\"|include <'$(PACKAGE)'\/\1>| ; s/include \"\.\.\/\.\.\/\('$(PACKAGE)'\/BC.*.h\)\"/include <\1>/' $< > $@
 
 libBAT_la_SOURCES= \
-	PTDiagnostics.cxx Warmup.cxx Convergence.cxx PTTemperatureAdaptation.cxx PTReseeding.cxx IntervalJumps.cxx PTGapFill.cxx ProposalTransforms.cxx PTTemperatureSchedule.h \
+	PTDiagnostics.cxx Warmup.cxx Convergence.cxx PTTemperatureAdaptation.cxx PTReseeding.cxx IntervalJumps.cxx PTGapFill.cxx ProposalTransforms.cxx \
 	$(incs:.h=.cxx)
 
 nodist_libBAT_la_SOURCES= \

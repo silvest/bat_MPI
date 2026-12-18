@@ -2600,6 +2600,7 @@ bool BCEngineMCMC::MetropolisPreRun()
     const bool smooth = fWarmup.scale_adaptation == kScaleSmooth;
     const bool loading = !fProposalCache.input.empty();
     const bool fixed_load = loading && !fProposalCache.resume_adaptation;
+    ValidateProductionPolicy();
     if (fWarmup.convergence_window) {
         const unsigned settling = fixed_load ? fProposalCache.warmup : fWarmup.settling_sweeps;
         if ((!staged && !fixed_load) || fWarmup.convergence_window > settling ||
@@ -3177,7 +3178,9 @@ bool BCEngineMCMC::Metropolis()
     // write flag select the source of the production draws.
     if (check_output && (!fMCMCOutputFile || !fMCMCOutputFile->IsWritable() || !fMCMCTree))
         throw std::runtime_error("Cannot initialize the requested ROOT output for production convergence checks");
-    auto production_draws = PrepareDiagnosticDraws(fMCMCNIterationsRun, true);
+    ValidateProductionPolicy();
+    const unsigned maximum = fWarmup.production.max_iterations ? fWarmup.production.max_iterations : fMCMCNIterationsRun;
+    auto production_draws = PrepareDiagnosticDraws(maximum, true);
 
     // check that correct objects of correct size have been created
     // these checks will fail if the user has changed the number of chains or parameters
@@ -3254,43 +3257,51 @@ bool BCEngineMCMC::Metropolis()
 
     // start the run
     fMCMCCurrentIteration = 0;
-    while (fMCMCCurrentIteration < (int)fMCMCNIterationsRun) {
+    unsigned budget = fMCMCNIterationsRun;
+    for (;;) {
+        while (fMCMCCurrentIteration < static_cast<int>(budget)) {
+            GetNewPointMetropolis();
+            EvaluateObservables();
 
-        GetNewPointMetropolis();
-        EvaluateObservables();
+            if (fMCMCCurrentIteration % nwrite == 0) {
+                BCLog::OutDetail(Form(" --> iteration number %6i (%3.0f %%)", fMCMCCurrentIteration, (double)(fMCMCCurrentIteration) / (double)budget * 100.));
+                if (fMCMCFlagWriteChainToFile && fMCMCTree)
+                    fMCMCTree->AutoSave("SaveSelf");
+            }
 
-        if (fMCMCCurrentIteration % nwrite == 0) {
-            BCLog::OutDetail(Form(" --> iteration number %6i (%3.0f %%)", fMCMCCurrentIteration, (double)(fMCMCCurrentIteration) / (double)fMCMCNIterationsRun * 100.));
-            if (fMCMCFlagWriteChainToFile && fMCMCTree)
-                fMCMCTree->AutoSave("SaveSelf");
+            if (fMCMCCurrentIteration % fMCMCNLag != 0) // apply lag
+                continue;
+
+            if (!production_draws.draws.empty())
+                RecordDiagnosticDraws(production_draws, fMCMCCurrentIteration / GetNLag() - 1);
+            MCMCUserIterationInterface();   // user action (overloadable)
+
+            for (unsigned c = 0; c < fMCMCNChains; ++c)
+                fMCMCStatistics[c].Update(fMCMCStates[c]);
+
+            // fill histograms
+            if (!fH1Marginalized.empty() || !fH2Marginalized.empty())
+                InChainFillHistograms();
+
+            // write chain to file
+            if (fMCMCFlagWriteChainToFile)
+                InChainFillTree();
         }
-
-        if (fMCMCCurrentIteration % fMCMCNLag != 0) // apply lag
-            continue;
-
-        if (!production_draws.draws.empty())
-            RecordDiagnosticDraws(production_draws, fMCMCCurrentIteration / GetNLag() - 1);
-        MCMCUserIterationInterface();   // user action (overloadable)
-
-        for (unsigned c = 0; c < fMCMCNChains; ++c)
-            fMCMCStatistics[c].Update(fMCMCStates[c]);
-
-        // fill histograms
-        if (!fH1Marginalized.empty() || !fH2Marginalized.empty())
-            InChainFillHistograms();
-
-        // write chain to file
-        if (fMCMCFlagWriteChainToFile)
-            InChainFillTree();
-
-    } // end run
+        if (fWarmup.production.targets.empty()) break;
+        // Outside the lag filter: a budget may end on an unretained sweep.
+        production_draws.kept = budget / GetNLag();
+        AssessDiagnosticDraws(production_draws, true);
+        if (fWarmup.status.production_decision != "continue") break;
+        budget += std::min(maximum - budget, fWarmup.production.check_interval);
+        BCLog::OutSummary(Form(" --> Continuing fixed-proposal production to %u sweeps per chain.", budget));
+    }
 
     EndPTDiagnostics();
     EndIntervalJumpPhase();
     EndGapFillPhase();
-    BCLog::OutSummary(Form(" --> Markov chains ran for %i iterations.", fMCMCNIterationsRun));
-
-    if (!production_draws.empty()) AssessDiagnosticDraws(production_draws, true);
+    BCLog::OutSummary(Form(" --> Markov chains ran for %u iterations.", budget));
+    if (fWarmup.production.targets.empty() && !production_draws.empty())
+        AssessDiagnosticDraws(production_draws, true);
 
     // reset total stats
     fMCMCStatistics_AllChains.Reset();
@@ -3911,7 +3922,9 @@ void BCEngineMCMC::PrintMarginalizationSummary() const
     BCLog::OutSummary(" ==============================");
 
     const auto& status = GetPreRunStatus();
-    if (status.posterior_convergence_assessed && !status.posterior_convergence_passed)
+    if (status.production_accepted && !status.posterior_convergence_passed)
+        BCLog::OutSummary(" WARNING: Only the selected marginals were accepted. Review all parameter warnings before using other results.");
+    else if (status.posterior_convergence_assessed && !status.posterior_convergence_passed)
         BCLog::OutSummary(" WARNING: Production convergence checks failed. Do not use these marginals for inference.");
 
     BCLog::OutSummary(" List of variables and properties of the marginalized distributions:");
@@ -3952,7 +3965,11 @@ void BCEngineMCMC::PrintMarginalizationSummary() const
         BCLog::OutSummary(Form(" Number of posterior chains (T=1):       %u", GetNColdChains()));
         if (GetParallelTempering())
             BCLog::OutSummary(Form(" Total replicas including hot chains:    %u", GetNChains()));
-        BCLog::OutSummary(Form(" Number of iterations per chain:         %u", fMCMCNIterationsRun));
+        if (status.targeted)
+            BCLog::OutSummary(Form(" Target decision: %s (%u checks, %u nuisance warnings)",
+                status.production_decision.c_str(), status.production_checks, status.nuisance_failures));
+        BCLog::OutSummary(Form(" Number of iterations per chain:         %u",
+            status.production_sweeps ? status.production_sweeps : fMCMCNIterationsRun));
 
         if (fMCMCProposeMultivariate) {
             BCLog::OutDetail(Form(" Scale factors and efficiencies (measured in last %u iterations):", fMCMCStatistics.front().n_samples_efficiency));
