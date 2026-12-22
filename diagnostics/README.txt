@@ -397,7 +397,7 @@ Configure the engine before initialization. For example, with four cold chains:
 The first 20000 settling sweeps are discarded without scoring. The final
 100000 sweeps yield 50000 draws per cold chain at lag 2. With the default
 settling cap, BAT checks every fifth such draw (10000 per chain). Settling
-is discarded in full. Production starts a separate check on all retained
+never enters production. Production starts a separate check on all retained
 draws at lag 2. Fixed proposal reloads use their own warmup length. Use a
 fresh run with at least two cold chains and at least eight retained draws
 per cold chain in each phase.
@@ -412,6 +412,23 @@ calculation uses the original chain order at T=1, including rejected steps.
 The ESS threshold is a total across chains, not a separate estimate per chain.
 
 Failed settling saves any requested proposal and throws before production.
+When a ROOT output filename is configured, BAT also saves the checked
+settling window in a separate file. In this example the file is
+results/run_failed_settling.root. Check bat-config --features for
+failed-settling-output. Inspect the following keys in the file.
+
+- fit_status (TNamed with title settling_check_failed).
+- failed_settling (TTree), with zero-based cold Chain, one-based Iteration
+  within fixed settling, and all free sampling parameters as doubles.
+- one diagnostic TH1D per free parameter, with the same name as its branch.
+  Histograms cover the finite draws. Nonfinite values remain in the tree.
+
+The tree contains exactly the checked draws after lag and stride. It excludes
+adaptation, heated chains, fixed parameters and computed observables. BAT
+does not reevaluate the likelihood. A complete new file replaces the previous
+failure file for that prefix. A pass leaves any old file alone. Use a distinct
+directory or output prefix per attempt. These draws are for diagnosis only.
+
 A failed production check records a warning and leaves draws available.
 BAT clients should check GetPreRunStatus().posterior_convergence_assessed
 and .posterior_convergence_passed before using results. The legacy stopping

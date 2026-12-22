@@ -287,8 +287,8 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     fWarmup.status.settling_sweeps = 0;
     fWarmup.status.settling_complete = false;
     // A separate phase uses fresh efficiency counters and journeys. No adaptation,
-    // user iteration callbacks, histograms or ROOT draws. The optional rank
-    // check has its own buffer, disjoint from adaptation and production.
+    // user iteration callbacks or production output. The optional rank
+    // check has its own buffer, saved separately only on a failed check.
     const unsigned start = sweeps - fWarmup.convergence_window;
     auto draws = PrepareDiagnosticDraws(fWarmup.convergence_window);
     for (auto& statistics : fMCMCStatistics) statistics.Reset(false, true);
@@ -326,7 +326,16 @@ void BCEngineMCMC::RunFixedProposalWarmup(unsigned sweeps)
     if (fWarmup.status.settling_zero_acceptance)
         BCLog::OutWarning(Form("Warmup proposal problems: %u parameter/slot kernels accepted no local moves during settling. Inspect the proposal and transport diagnostics before using production results.",
             fWarmup.status.settling_zero_acceptance));
-    // Discard settling efficiencies as well as samples; production starts clean.
+    // Production starts with fresh counters even if a diagnostic file is saved.
     for (auto& statistics : fMCMCStatistics) statistics.Reset(false, true);
     UpdatePreRunStatusOutput();
+    if (fWarmup.status.settling_check_assessed && !fWarmup.status.settling_check_passed &&
+        !fMCMCOutputFilename.empty()) {
+        try {
+            WriteFailedSettling(draws);
+        } catch (const std::exception& error) {
+            // Still save the proposal and report the original settling failure.
+            BCLog::OutError(std::string("Cannot save failed settling diagnostics: ") + error.what());
+        }
+    }
 }

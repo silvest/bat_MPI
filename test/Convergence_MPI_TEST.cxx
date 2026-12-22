@@ -3,6 +3,7 @@
 #include <BAT/BCLog.h>
 #include "../src/TargetConvergence.h"
 #include <TFile.h>
+#include <TH1D.h>
 #include <TTree.h>
 #include <mpi.h>
 #include <cmath>
@@ -131,6 +132,68 @@ static std::string read(const char* file)
 {
     std::ifstream in(file);
     return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+// Exercise the inverse of RecordDiagnosticDraws with a nonzero offset,
+// non-unit lag, a fixed parameter between free parameters and hot replicas.
+class SettlingFixture : public OutputModel {
+public:
+    void save()
+    {
+        SetConvergenceChecks(83, 8, "", 16);
+        WriteMarkovChain("check_thinned.root", "RECREATE", true, false);
+        fWarmup.status.settling_sweeps = 183;
+        auto b = PrepareDiagnosticDraws(83);
+        check(b.offset == 2 && b.stride == 3 && b.kept == 13, "wrong fixture layout");
+        fMCMCStates.resize(GetNChains());
+        for (unsigned j = 0; j < 41; ++j) {
+            for (unsigned c = 0; c < GetNChains(); ++c)
+                fMCMCStates[c].parameters = {1000.*c + 102. + 2*j, .1, -3.};
+            RecordDiagnosticDraws(b, j);
+        }
+        WriteFailedSettling(b);
+    }
+};
+
+static void checkFailedSettling()
+{
+    SettlingFixture fixture;
+    fixture.save();
+    TFile file("check_thinned_failed_settling.root", "READ");
+    TTree* tree = nullptr;
+    file.GetObject("failed_settling", tree);
+    check(tree && tree->GetEntries() == 4*13 && !tree->GetBranch("fixed") &&
+          !file.Get("rank_check_mcmc"), "incorrect settling columns or chain count");
+    unsigned chain = 0, sweep = 0;
+    double x = 0., y = 0.;
+    tree->SetBranchAddress("Chain", &chain);
+    tree->SetBranchAddress("Iteration", &sweep);
+    tree->SetBranchAddress("x", &x);
+    tree->SetBranchAddress("y", &y);
+    for (unsigned i = 0; i < 4*13; ++i) {
+        check(tree->GetEntry(i) > 0 && chain == i%4 && sweep == 110 + 6*(i/4) &&
+              x == 1000.*chain + sweep && y == -3., "settling draw or sweep changed");
+    }
+    for (const char* name : {"x", "y"}) {
+        TH1D* hist = nullptr;
+        file.GetObject(name, hist);
+        check(hist && hist->Integral() == 4*13, "settling histogram lost draws");
+    }
+    file.Close();
+
+    // A bad destination must not mask the failed check or prevent a restart.
+    Model bad(2000);
+    bad.SetConvergenceChecks(16);
+    bad.SetProposalFunctionOutput("check_recovery.txt");
+    std::remove("check_recovery.txt");
+    bad.WriteMarkovChain("check_thinned_failed_settling.root/impossible.root", "RECREATE", true, false);
+    bool stopped = false;
+    try { bad.MarginalizeAll(BCIntegrate::kMargMetropolis); }
+    catch (const std::runtime_error& e) {
+        stopped = std::string(e.what()).find("settling failed") != std::string::npos;
+    }
+    check(stopped && !bad.callbacks && !read("check_recovery.txt").empty(),
+          "file error masked settling failure or lost proposal");
 }
 
 static void checkOutput()
@@ -532,6 +595,7 @@ int main(int argc, char** argv)
         BCLog::SetLogLevelScreen(BCLog::nothing);
         numerical();
         lifecycle();
+        checkFailedSettling();
         checkOutput();
         testRegions();
         testPartitions();

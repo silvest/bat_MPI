@@ -72,6 +72,8 @@ class BCDisjointFlatPrior;
 #define BAT_HAS_FULL_PRODUCTION_CONVERGENCE 1
 /** Bounded, fixed-kernel production with explicit marginal targets. */
 #define BAT_HAS_TARGET_CONVERGENCE 1
+/** Save the checked cold draws separately after a failed settling check. */
+#define BAT_HAS_FAILED_SETTLING_OUTPUT 1
 
 // ---------------------------------------------------------
 
@@ -667,7 +669,9 @@ public:
      * production draws. Both use GetNLag(). Zero window disables (default).
      * Requires staged warmup or a fixed proposal load and >= 2 cold chains.
      * A failed settling check stops before production after saving any requested
-     * proposal. Production draws remain available even if their check fails.
+     * proposal. With a configured ROOT filename, BAT saves the failed check's
+     * draws in <prefix>_failed_settling.root for diagnostics only.
+     * Production draws remain available even if their check fails.
      * max_draws_per_chain (0: 100 * ess_per_chain) caps the settling sample.
      * Longer windows keep every stride-th retained draw, aligned to the end.
      * Production uses all retained draws, one parameter at a time from the
@@ -2638,6 +2642,7 @@ protected:
     /** retained: 0-based index of the retained (post-lag) draw within the phase. */
     void RecordDiagnosticDraws(DiagnosticDraws& draws, unsigned retained) const;
     void AssessDiagnosticDraws(DiagnosticDraws& draws, bool production);
+    void WriteFailedSettling(const DiagnosticDraws& draws) const;
     void ValidateProductionPolicy() const;
     /** A derived engine can provide its current reporting axis, including
      * limits determined from buffered production draws, at each checkpoint. */

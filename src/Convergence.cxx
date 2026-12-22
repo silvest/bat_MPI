@@ -6,9 +6,14 @@
 #include <set>
 #include <Math/QuantFuncMathCore.h>
 #include <TBranch.h>
+#include <TDirectory.h>
 #include <TFile.h>
+#include <TH1D.h>
+#include <TNamed.h>
 #include <TTree.h>
+#include <TUUID.h>
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <complex>
@@ -17,6 +22,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <system_error>
 
 namespace {
 using std::size_t;
@@ -566,6 +572,92 @@ void BCEngineMCMC::AssessDiagnosticDraws(DiagnosticDraws& buffer, bool productio
         BCLog::OutSummary(Form(" --> Check %u took %.3f s for %zu parameters and %zu retained draws each.",
                                s.production_checks, elapsed.count(), results.size(), total));
     }
+}
+
+void BCEngineMCMC::WriteFailedSettling(const DiagnosticDraws& buffer) const
+{
+    // Settling never spills to disk. Preserve exactly the cold draws used by
+    // the check, without calling the model or touching the production tree.
+    const unsigned chains = GetNColdChains();
+    if (buffer.empty() || buffer.kept != buffer.capacity || buffer.draws.size() != GetNParameters())
+        throw std::logic_error("Incomplete settling buffer");
+    std::string path = fMCMCOutputFilename;
+    if (path.size() >= 5 && path.compare(path.size()-5, 5, ".root") == 0)
+        path.resize(path.size()-5);
+    path += "_failed_settling.root";
+    // Publish only a closed, complete file. An interrupted or failed write
+    // must not replace a previous diagnostic file with a partial tree.
+    const std::string temporary = path + ".tmp." + TUUID().AsString();
+    TDirectory::TContext context;
+    TFile file(temporary.c_str(), "CREATE", "Failed settling - diagnostics only");
+    if (file.IsZombie() || !file.IsWritable()) throw std::runtime_error("Cannot create " + temporary);
+    try {
+        TNamed status("fit_status", "settling_check_failed");
+        if (status.Write() <= 0) throw std::runtime_error("Cannot write status to " + path);
+        unsigned chain = 0, iteration = 0;
+        Values row(GetNParameters());
+        TTree tree("failed_settling", "Failed fixed-proposal settling - diagnostics only");
+        if (!tree.Branch("Chain", &chain, "chain/i") ||
+            !tree.Branch("Iteration", &iteration, "iteration/i"))
+            throw std::runtime_error("Cannot create identifiers in " + path);
+        std::set<std::string> names{"Chain", "Iteration", tree.GetName(), status.GetName()};
+        for (unsigned p = 0; p < GetNParameters(); ++p) {
+            const auto& parameter = GetParameter(p);
+            if (parameter.Fixed()) continue;
+            const auto& values = buffer.draws[p];
+            if (values.size() != size_t(chains)*buffer.kept)
+                throw std::logic_error("Incomplete draw column for " + parameter.GetName());
+            std::string name = parameter.GetSafeName();
+            while (name.empty() || !names.insert(name).second) name = "parameter_" + name;
+            if (!tree.Branch(name.c_str(), &row[p], (name + "/D").c_str()))
+                throw std::runtime_error("Cannot create branch " + name);
+
+            // Use the full observed range, even when the chain is stuck or a
+            // reporting range would clip the tails. Keep nonfinite draws in
+            // the tree but exclude them from the histogram.
+            double lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (double x : values) {
+                if (!std::isfinite(x)) continue;
+                lo = std::min(lo, x);
+                hi = std::max(hi, x);
+            }
+            if (lo > hi) lo = hi = 0.;
+            const double scale = std::max(std::abs(lo), std::abs(hi));
+            const double pad = lo < hi ? std::max(0.01*(hi-lo), std::numeric_limits<double>::epsilon()*scale)
+                                       : 0.01*(scale > 0. ? scale : 1.);
+            const std::string title = "Failed settling (diagnostics only);" + parameter.GetName() + ";Draws";
+            TH1D marginal(name.c_str(), title.c_str(), parameter.GetNbins(), lo-pad, hi+pad);
+            marginal.SetDirectory(nullptr);
+            for (double x : values)
+                if (std::isfinite(x)) marginal.Fill(x);
+            if (marginal.Write() <= 0) throw std::runtime_error("Cannot write marginal " + name);
+        }
+        const unsigned start = fWarmup.status.settling_sweeps - fWarmup.convergence_window;
+        for (unsigned i = 0; i < buffer.kept; ++i) {
+            // Invert RecordDiagnosticDraws, including its initial offset.
+            iteration = start + (buffer.offset + (i+1)*buffer.stride)*GetNLag();
+            for (chain = 0; chain < chains; ++chain) {
+                const size_t index = size_t(chain)*buffer.kept + i;
+                for (unsigned p = 0; p < row.size(); ++p)
+                    if (!buffer.draws[p].empty()) row[p] = buffer.draws[p][index];
+                if (tree.Fill() < 0) throw std::runtime_error("Cannot fill " + path);
+            }
+        }
+        if (tree.Write("", TObject::kOverwrite) <= 0)
+            throw std::runtime_error("Cannot write tree to " + path);
+    } catch (...) {
+        file.Close();
+        std::remove(temporary.c_str());
+        throw;
+    }
+    file.Close();
+    if (file.TestBit(TFile::kWriteError) || std::rename(temporary.c_str(), path.c_str()) != 0) {
+        const int error = file.TestBit(TFile::kWriteError) ? EIO : errno;
+        std::remove(temporary.c_str());
+        throw std::system_error(error, std::generic_category(), "Cannot save " + path);
+    }
+    BCLog::OutWarning(Form("Failed settling: saved %u draws per cold chain in %s for diagnostics only.",
+                           buffer.kept, path.c_str()));
 }
 
 void BCEngineMCMC::CheckSettlingResult() const
