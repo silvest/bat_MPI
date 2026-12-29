@@ -151,7 +151,8 @@ def diagnostic(values, fixed=False, rhat_limit=1.01, ess_per_chain=100):
             out["rhat"] = float(az.rhat(x, method="rank"))
         for method in ("bulk", "tail", "mean"):
             out["ess_" + method] = float(az.ess(x, method=method))
-        out["mcse_mean"] = float(az.mcse(x, method="mean"))
+        # ArviZ 0.23 returns a one-element array here when numba is installed.
+        out["mcse_mean"] = np.asarray(az.mcse(x, method="mean"), dtype=float).item()
     flags = []
     if m < 2:
         flags.append("insufficient_chains")

@@ -6,6 +6,8 @@ import math
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
+import warnings
 
 import numpy as np
 import uproot
@@ -53,6 +55,14 @@ class StatisticalDiagnostics(unittest.TestCase):
         self.assertGreater(result["ess_bulk"], self.x.size*.7)
         self.assertLess(result["mcse_mean"], .012)
         self.assertEqual(result["status"], "ok")
+
+    def test_one_element_mcse_is_accepted(self):
+        # ArviZ with numba returns shape (1,); float() on it fails with NumPy 2.5 and warns before.
+        with mock.patch.object(diag.az, "mcse", return_value=np.array([.25])), warnings.catch_warnings():
+            warnings.simplefilter("error", DeprecationWarning)
+            result = diag.diagnostic(self.x)
+        self.assertIs(type(result["mcse_mean"]), float)
+        self.assertEqual(result["mcse_mean"], .25)
 
     def test_shifted_chains_flagged(self):
         self.x[0] += 4
